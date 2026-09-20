@@ -160,6 +160,12 @@ impl Results {
         }
     }
 
+    pub fn select_cell(&mut self, row: usize, column: usize) {
+        self.row = row;
+        self.column = column;
+        self.clamp();
+    }
+
     pub fn selected_cell(&self) -> Option<Option<&str>> {
         self.active()?
             .rows

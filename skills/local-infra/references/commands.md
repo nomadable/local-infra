@@ -60,7 +60,7 @@ respectively; fetch the new secret with `linf db env <database>` when the user n
 
 | Command | Purpose |
 | --- | --- |
-| `linf sql open <database-or-profile>` | Open the native keyboard-driven workspace. Do not run from a non-interactive agent. |
+| `linf sql open <database-or-profile>` | Open the native keyboard-and-mouse workspace. `F9` runs the current statement or selection, `F5` runs the whole buffer, and SQL/catalog completions open automatically while typing. Do not run from a non-interactive agent. |
 | `linf sql exec <source> (--command SQL | --file PATH\\|-) [--output table\\|csv\\|json\\|jsonl]` | Execute statements through the same streaming runner used by the TUI. Prefer `--file -` for generated SQL so it does not enter shell history. |
 | `linf sql catalog <source>` | List PostgreSQL schemas, relations, columns, primary keys, and foreign keys. |
 | `linf sql history [--limit N]` | Read execution metadata. Query text is opt-in per external profile and is redacted before storage. |

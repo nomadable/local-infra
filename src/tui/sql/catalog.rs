@@ -167,6 +167,11 @@ impl CatalogState {
         }
     }
 
+    pub fn select(&mut self, index: usize, viewport: usize) {
+        let delta = index as isize - self.cursor as isize;
+        self.move_by(delta, viewport);
+    }
+
     pub fn toggle(&mut self) {
         let Some(node) = self.selected() else { return };
         if !node.expandable {

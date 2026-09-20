@@ -231,6 +231,12 @@ impl Buffer {
         self.anchor = None;
     }
 
+    pub fn set_cursor(&mut self, line: usize, column: usize, select: bool) {
+        self.begin_selection(select);
+        self.cursor = self.byte_at_line_column(line, column);
+        self.end_selection(select);
+    }
+
     pub fn line_column(&self) -> (usize, usize) {
         let before = &self.text[..self.cursor];
         let line = before.bytes().filter(|byte| *byte == b'\n').count();
@@ -482,5 +488,16 @@ mod tests {
         assert_eq!(buffer.text, "select 2");
         buffer.undo();
         assert_eq!(buffer.text, "select 1");
+    }
+
+    #[test]
+    fn mouse_cursor_position_supports_unicode_and_drag_selection() {
+        let mut buffer = Buffer::empty(1);
+        buffer.insert("select 한글\nfrom users");
+
+        buffer.set_cursor(0, 8, false);
+        assert_eq!(buffer.line_column(), (0, 8));
+        buffer.set_cursor(1, 4, true);
+        assert_eq!(buffer.selected_text(), Some("글\nfrom"));
     }
 }

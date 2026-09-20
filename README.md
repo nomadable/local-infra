@@ -242,10 +242,13 @@ linf sql catalog acme_dev
 linf sql history --limit 20
 ```
 
-작업공간은 여러 buffer와 crash recovery, 선택/current statement 실행(`Ctrl+Enter`),
+작업공간은 여러 buffer와 crash recovery, 선택/current statement 실행(`F9`, `Ctrl+Enter`),
 전체 buffer 실행(`F5`), server cancellation(`Ctrl+C`), SQL format(`F4`), catalog(`F6`),
 외부 connection 관리(`F7`), history(`F8`), pane 전체 화면(`F10`)을 지원합니다.
-결과는 keyboard로 탐색하며 `Ctrl+E`로 preview limit과 독립적인 CSV, JSON, JSONL 파일을
+SQL keyword와 catalog의 schema, relation, column은 두 글자부터 자동으로 제안되며 `Tab` 또는
+`Enter`로 삽입합니다. `Ctrl+Space`는 빈 prefix에서도 후보를 명시적으로 엽니다. 마우스로 pane
+focus, editor cursor와 drag selection, catalog와 result 선택, wheel 탐색, completion 선택을
+제어할 수 있습니다. 결과는 `Ctrl+E`로 preview limit과 독립적인 CSV, JSON, JSONL 파일을
 `0600` 권한으로 export합니다. export query는 writable 작업공간에서도 server-side
 read-only transaction으로 다시 실행되어 쓰기 side effect를 만들지 않습니다.
 

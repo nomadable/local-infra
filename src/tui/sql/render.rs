@@ -22,6 +22,86 @@ const WARN: Color = Color::Rgb(255, 190, 92);
 const DANGER: Color = Color::Rgb(255, 112, 112);
 const SELECT: Color = Color::Rgb(44, 72, 112);
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorkbenchAreas {
+    pub header: Rect,
+    pub footer: Rect,
+    pub catalog: Option<Rect>,
+    pub editor: Option<Rect>,
+    pub results: Option<Rect>,
+}
+
+pub(crate) fn workbench_areas(area: Rect, fullscreen: Option<Pane>) -> WorkbenchAreas {
+    let shell = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(8),
+        Constraint::Length(2),
+    ])
+    .split(area);
+    let mut areas = WorkbenchAreas {
+        header: shell[0],
+        footer: shell[2],
+        catalog: None,
+        editor: None,
+        results: None,
+    };
+    if let Some(pane) = fullscreen {
+        match pane {
+            Pane::Catalog => areas.catalog = Some(shell[1]),
+            Pane::Editor => areas.editor = Some(shell[1]),
+            Pane::Results => areas.results = Some(shell[1]),
+        }
+        return areas;
+    }
+    let horizontal = Layout::horizontal([Constraint::Percentage(29), Constraint::Percentage(71)])
+        .split(shell[1]);
+    let right = Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(horizontal[1]);
+    areas.catalog = Some(horizontal[0]);
+    areas.editor = Some(right[0]);
+    areas.results = Some(right[1]);
+    areas
+}
+
+pub(crate) fn panel_inner(area: Rect) -> Rect {
+    Block::default().borders(Borders::ALL).inner(area)
+}
+
+pub(crate) fn contains(area: Rect, column: u16, row: u16) -> bool {
+    column >= area.x && column < area.right() && row >= area.y && row < area.bottom()
+}
+
+pub(crate) fn completion_area(area: Rect, workspace: &Workspace) -> Rect {
+    let height = (workspace.completions.len().min(8) + 2) as u16;
+    let width = 46u16.min(area.width.saturating_sub(4));
+    let fallback = Rect::new(
+        area.x + area.width.saturating_sub(width + 2),
+        area.y + 3,
+        width,
+        height,
+    );
+    let Some(editor) = workbench_areas(area, workspace.fullscreen).editor else {
+        return fallback;
+    };
+    let inner = panel_inner(editor);
+    let buffer = workspace.buffers.active();
+    let (line, column) = buffer.line_column();
+    if line < workspace.editor_scroll {
+        return fallback;
+    }
+    let line_width = buffer.text.lines().count().max(1).to_string().len() as u16;
+    let cursor_x =
+        inner.x + line_width + 3 + column.saturating_sub(workspace.editor_horizontal) as u16;
+    let cursor_y = inner.y + (line - workspace.editor_scroll) as u16;
+    let x = cursor_x.min(area.right().saturating_sub(width + 1));
+    let y = if cursor_y.saturating_add(height + 1) < editor.bottom() {
+        cursor_y + 1
+    } else {
+        cursor_y.saturating_sub(height)
+    };
+    Rect::new(x, y, width, height)
+}
+
 pub fn draw(frame: &mut Frame, workspace: &Workspace) {
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default().bg(BG)), area);
@@ -38,15 +118,18 @@ pub fn draw(frame: &mut Frame, workspace: &Workspace) {
         );
         return;
     }
-    let shell = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(8),
-        Constraint::Length(2),
-    ])
-    .split(area);
-    header(frame, workspace, shell[0]);
-    body(frame, workspace, shell[1]);
-    footer(frame, workspace, shell[2]);
+    let areas = workbench_areas(area, workspace.fullscreen);
+    header(frame, workspace, areas.header);
+    if let Some(area) = areas.catalog {
+        catalog(frame, workspace, area);
+    }
+    if let Some(area) = areas.editor {
+        editor(frame, workspace, area);
+    }
+    if let Some(area) = areas.results {
+        results(frame, workspace, area);
+    }
+    footer(frame, workspace, areas.footer);
     if let Some(overlay) = &workspace.overlay {
         overlay_widget(frame, workspace, overlay, area);
     } else if !workspace.completions.is_empty() {
@@ -124,24 +207,6 @@ fn header(frame: &mut Frame, workspace: &Workspace, area: Rect) {
         ),
         area,
     );
-}
-
-fn body(frame: &mut Frame, workspace: &Workspace, area: Rect) {
-    if let Some(pane) = workspace.fullscreen {
-        match pane {
-            Pane::Catalog => catalog(frame, workspace, area),
-            Pane::Editor => editor(frame, workspace, area),
-            Pane::Results => results(frame, workspace, area),
-        }
-        return;
-    }
-    let horizontal =
-        Layout::horizontal([Constraint::Percentage(29), Constraint::Percentage(71)]).split(area);
-    let right = Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(horizontal[1]);
-    catalog(frame, workspace, horizontal[0]);
-    editor(frame, workspace, right[0]);
-    results(frame, workspace, right[1]);
 }
 
 fn panel(title: String, focused: bool) -> Block<'static> {
@@ -384,7 +449,7 @@ fn results(frame: &mut Frame, workspace: &Workspace, area: Rect) {
     frame.render_widget(block, area);
     let Some(tab) = workspace.results.active() else {
         frame.render_widget(
-            Paragraph::new("Ctrl+Enter current/selection · F5 whole buffer")
+            Paragraph::new("F9 current/selection · F5 whole buffer")
                 .style(Style::default().fg(MUTED)),
             inner,
         );
@@ -488,9 +553,9 @@ fn results(frame: &mut Frame, workspace: &Workspace, area: Rect) {
 
 fn footer(frame: &mut Frame, workspace: &Workspace, area: Rect) {
     let hints = match workspace.focus {
-        Pane::Catalog => "Tab pane  ↑↓ move  Enter insert  r refresh  F10 fullscreen",
-        Pane::Editor => "Ctrl+Enter run  F5 all  F4 format  Ctrl+Space complete  Ctrl+N/W buffer",
-        Pane::Results => "↑↓←→ navigate  [ ] result  Enter detail  y copy  Ctrl+E export",
+        Pane::Catalog => "Click/scroll browse  Enter insert  r refresh  F10 fullscreen",
+        Pane::Editor => "F9 run  F5 all  F4 format  Tab accept completion  Ctrl+N/W buffer",
+        Pane::Results => "Click/scroll navigate  [ ] result  Enter detail  y copy  Ctrl+E export",
     };
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
     frame.render_widget(
@@ -702,14 +767,7 @@ fn overlay_widget(frame: &mut Frame, workspace: &Workspace, overlay: &Overlay, a
 }
 
 fn completions(frame: &mut Frame, workspace: &Workspace, area: Rect) {
-    let height = (workspace.completions.len().min(8) + 2) as u16;
-    let width = 46u16.min(area.width.saturating_sub(4));
-    let rect = Rect::new(
-        area.x + area.width.saturating_sub(width + 2),
-        area.y + 3,
-        width,
-        height,
-    );
+    let rect = completion_area(area, workspace);
     frame.render_widget(Clear, rect);
     let lines = workspace
         .completions
@@ -728,7 +786,10 @@ fn completions(frame: &mut Frame, workspace: &Workspace, area: Rect) {
         })
         .collect::<Vec<_>>();
     frame.render_widget(
-        Paragraph::new(lines).block(panel(" Autocomplete ".into(), true)),
+        Paragraph::new(lines).block(panel(
+            " Autocomplete · ↑↓ choose · Tab/Enter insert ".into(),
+            true,
+        )),
         rect,
     );
 }
@@ -768,4 +829,24 @@ fn fit(value: &str, width: usize) -> String {
 
 fn spinner(tick: usize) -> &'static str {
     ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][tick % 10]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workbench_areas_match_rendered_panes_and_fullscreen() {
+        let area = Rect::new(0, 0, 120, 40);
+        let normal = workbench_areas(area, None);
+        assert!(normal.catalog.is_some());
+        assert!(normal.editor.is_some());
+        assert!(normal.results.is_some());
+        assert!(contains(normal.editor.unwrap(), 80, 10));
+
+        let fullscreen = workbench_areas(area, Some(Pane::Results));
+        assert!(fullscreen.catalog.is_none());
+        assert!(fullscreen.editor.is_none());
+        assert_eq!(fullscreen.results, Some(Rect::new(0, 2, 120, 36)));
+    }
 }

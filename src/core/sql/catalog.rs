@@ -144,6 +144,43 @@ impl Catalog {
                 );
             }
         }
+
+        if let Some((qualifier, member_prefix)) = prefix.rsplit_once('.') {
+            let normalized_qualifier = qualifier
+                .split('.')
+                .map(|part| part.trim_matches('"').to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join(".");
+            let member_prefix = member_prefix.trim_matches('"').to_ascii_lowercase();
+            for relation in &self.relations {
+                let schema = relation.schema.to_ascii_lowercase();
+                let relation_name = relation.name.to_ascii_lowercase();
+                let qualified_relation = format!("{schema}.{relation_name}");
+                if normalized_qualifier == schema {
+                    add_completion(
+                        &mut values,
+                        &relation.name,
+                        format!("{qualifier}.{}", quote_identifier(&relation.name)),
+                        CompletionKind::Relation,
+                        &member_prefix,
+                    );
+                }
+                if normalized_qualifier == relation_name
+                    || normalized_qualifier == qualified_relation
+                {
+                    for column in &relation.columns {
+                        add_completion(
+                            &mut values,
+                            &column.name,
+                            format!("{qualifier}.{}", quote_identifier(&column.name)),
+                            CompletionKind::Column,
+                            &member_prefix,
+                        );
+                    }
+                }
+            }
+        }
+
         values.into_values().take(100).collect()
     }
 }
@@ -337,5 +374,40 @@ mod tests {
         assert_eq!(quote_identifier("select"), "\"select\"");
         assert_eq!(quote_identifier("User Name"), "\"User Name\"");
         assert_eq!(quote_identifier("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn completion_follows_schema_and_relation_qualifiers() {
+        let catalog = Catalog {
+            database: "app".into(),
+            relations: vec![CatalogRelation {
+                schema: "public".into(),
+                name: "auth_user".into(),
+                kind: RelationKind::Table,
+                system: false,
+                columns: vec![CatalogColumn {
+                    name: "email".into(),
+                    data_type: "text".into(),
+                    nullable: false,
+                    default: None,
+                    primary_key: false,
+                }],
+                primary_key: Vec::new(),
+                foreign_keys: Vec::new(),
+            }],
+        };
+
+        assert!(catalog
+            .completions("public.au")
+            .iter()
+            .any(|item| item.value == "public.auth_user"));
+        assert!(catalog
+            .completions("auth_user.em")
+            .iter()
+            .any(|item| item.value == "auth_user.email"));
+        assert!(catalog
+            .completions("public.auth_user.em")
+            .iter()
+            .any(|item| item.value == "public.auth_user.email"));
     }
 }

@@ -152,7 +152,7 @@ SQL 작업공간은 인프라 관리용 `psql` 실행 경로와 분리한다. `p
 - **SQL Editor**: buffer tab, SQL 입력, 검색, 자동완성
 - **Results**: row grid, command status, 오류, export 상태
 
-`Tab`과 `Shift+Tab`은 pane focus를 이동한다. `F10`은 현재 pane을 전체 화면으로 전환한다. `Esc`는 자동완성, 검색, modal을 닫고 마지막 단계에서만 작업공간 종료를 요청한다.
+`Tab`과 `Shift+Tab`은 pane focus를 이동한다. 마우스 click은 pane focus, editor cursor, catalog node, result cell을 선택하며 editor drag는 selection을 만들고 wheel은 pointer 아래 pane을 탐색한다. `F10`은 현재 pane을 전체 화면으로 전환한다. `Esc`는 자동완성, 검색, modal을 닫고 마지막 단계에서만 작업공간 종료를 요청한다.
 
 ### 기본 키 계약
 
@@ -161,8 +161,8 @@ SQL 작업공간은 인프라 관리용 `psql` 실행 경로와 분리한다. `p
 | 동작 | 기본 키 | 조건 |
 |---|---|---|
 | SQL 작업공간 열기 | `o` | PostgreSQL resource 선택 |
-| 현재 statement 실행 | `Ctrl+Enter` | editor focus |
-| 선택 영역 실행 | `Ctrl+Enter` | 선택 영역 존재 |
+| 현재 statement 실행 | `F9`, `Ctrl+Enter` | editor focus |
+| 선택 영역 실행 | `F9`, `Ctrl+Enter` | 선택 영역 존재 |
 | 전체 buffer 실행 | `F5` | editor focus |
 | 실행 취소 | `Ctrl+C` | query 실행 중 |
 | 새 buffer | `Ctrl+N` | 작업공간 |
@@ -174,7 +174,7 @@ SQL 작업공간은 인프라 관리용 `psql` 실행 경로와 분리한다. `p
 | pane 전체 화면 | `F10` | 작업공간 |
 | 결과 export | `Ctrl+E` | 결과 존재 |
 
-터미널이 `Ctrl+Enter`를 구분하지 못하면 `F5`가 전체 실행 경로를 보장한다. 선택 영역 실행에는 keymap override를 설정할 수 있다.
+`F9`는 Omarchy의 전역 `Ctrl+Enter` 전체화면 binding과 충돌하지 않는 기본 실행 경로다. `Ctrl+Enter`도 terminal이 전달하는 환경에서는 동일하게 동작한다.
 
 ## 기능 요구사항
 
@@ -678,6 +678,13 @@ Editor widget은 기존 Ratatui layout과 keymap에 통합 가능한지 먼저 �
 - 외부 profile의 vault reference는 기존 SecretStore에만 저장하고 profile row, CLI JSON, history에는 password를 저장하지 않는다.
 - 기존 `psql` 기반 관리·백업 경로는 유지하며 SQL subsystem 실패와 독립적이다.
 - Linux x86_64 `cargo build --release --locked` 기준 stripped binary는 15,469,816 bytes다. 이전 release baseline이 없어 증분 크기는 다음 tagged release 비교에서 기록한다.
+
+## v0.7.0 release note
+
+- SQL keyword는 두 글자부터 자동으로 제안하며 catalog가 준비되면 schema, relation, column 후보를 합친다.
+- `schema.relation`, `relation.column`, `schema.relation.column` qualifier 자동완성을 지원한다.
+- mouse click으로 pane focus, editor cursor, catalog node, result cell, completion 후보를 선택하고 editor drag selection과 pointer pane wheel 탐색을 지원한다.
+- Omarchy의 전역 `Ctrl+Enter` binding과 충돌하지 않도록 현재 statement 또는 selection 실행에 `F9`를 추가한다. `Ctrl+Enter` 호환 경로와 `F5` 전체 buffer 실행은 유지한다.
 
 ## 완료 정의
 

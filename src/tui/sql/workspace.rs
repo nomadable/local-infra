@@ -10,7 +10,10 @@ use crate::core::progress::Cancel;
 use crate::core::sql::{self, ResolvedSqlConnection, SqlConnectionSource, SqlEndpoint};
 use crate::core::Ctx;
 use crate::tui::terminal::{TerminalGuard, Tui};
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -287,6 +290,10 @@ pub(crate) async fn run_in_terminal_with_start(
     }
 
     let outcome = loop {
+        let area = match terminal.size() {
+            Ok(size) => Rect::new(0, 0, size.width, size.height),
+            Err(error) => break Err(error.into()),
+        };
         if let Err(error) = terminal.draw(|frame| render::draw(frame, &workspace)) {
             break Err(error.into());
         }
@@ -295,7 +302,7 @@ pub(crate) async fn run_in_terminal_with_start(
         }
         tokio::select! {
             event = terminal_events.recv() => match event {
-                Some(event) => workspace.on_terminal_event(event),
+                Some(event) => workspace.on_terminal_event(event, area),
                 None => break Ok(()),
             },
             Some(event) = rx.recv() => workspace.on_workspace_event(event),
@@ -816,19 +823,180 @@ impl Workspace {
         self.keep_cursor_visible();
     }
 
-    fn on_terminal_event(&mut self, event: Event) {
+    fn on_terminal_event(&mut self, event: Event, area: Rect) {
         match event {
             Event::Paste(text) if self.overlay.is_none() && self.focus == Pane::Editor => {
                 self.buffers.active_mut().insert(&text);
-                self.completions.clear();
+                self.update_completions(false);
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
+            Event::Mouse(mouse) => self.on_mouse(mouse, area),
             Event::Resize(..)
-            | Event::Mouse(_)
             | Event::FocusGained
             | Event::FocusLost
             | Event::Paste(_)
             | Event::Key(_) => {}
+        }
+    }
+
+    fn on_mouse(&mut self, mouse: MouseEvent, area: Rect) {
+        if self.overlay.is_some() {
+            return;
+        }
+        if !self.completions.is_empty() {
+            let completion = render::completion_area(area, self);
+            if render::contains(completion, mouse.column, mouse.row) {
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let inner = render::panel_inner(completion);
+                        let index = mouse.row.saturating_sub(inner.y) as usize;
+                        if index < self.completions.len().min(8) {
+                            self.accept_completion(index);
+                        }
+                    }
+                    MouseEventKind::ScrollUp => {
+                        self.completion_index = self.completion_index.saturating_sub(1);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.completion_index =
+                            (self.completion_index + 1).min(self.completions.len() - 1);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        }
+
+        let areas = render::workbench_areas(area, self.fullscreen);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(catalog) = areas
+                    .catalog
+                    .filter(|pane| render::contains(*pane, mouse.column, mouse.row))
+                {
+                    self.focus = Pane::Catalog;
+                    self.click_catalog(catalog, mouse.column, mouse.row);
+                } else if let Some(editor) = areas
+                    .editor
+                    .filter(|pane| render::contains(*pane, mouse.column, mouse.row))
+                {
+                    self.focus = Pane::Editor;
+                    self.place_editor_cursor(editor, mouse.column, mouse.row, false);
+                } else if let Some(results) = areas
+                    .results
+                    .filter(|pane| render::contains(*pane, mouse.column, mouse.row))
+                {
+                    self.focus = Pane::Results;
+                    self.click_results(results, mouse.column, mouse.row);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(editor) = areas
+                    .editor
+                    .filter(|pane| render::contains(*pane, mouse.column, mouse.row))
+                {
+                    self.focus = Pane::Editor;
+                    self.place_editor_cursor(editor, mouse.column, mouse.row, true);
+                }
+            }
+            MouseEventKind::ScrollUp => self.scroll_mouse(areas, mouse.column, mouse.row, -3),
+            MouseEventKind::ScrollDown => self.scroll_mouse(areas, mouse.column, mouse.row, 3),
+            _ => {}
+        }
+    }
+
+    fn click_catalog(&mut self, area: Rect, column: u16, row: u16) {
+        let inner = render::panel_inner(area);
+        if !render::contains(inner, column, row) {
+            return;
+        }
+        let leading =
+            if self.endpoint.is_some() { 2 } else { 1 } + usize::from(self.catalog.error.is_some());
+        let visible_row = row.saturating_sub(inner.y) as usize;
+        let Some(node_row) = visible_row.checked_sub(leading) else {
+            return;
+        };
+        let index = self.catalog.offset + node_row;
+        if index >= self.catalog.nodes().len() {
+            return;
+        }
+        let activate = self.catalog.cursor == index;
+        self.catalog.select(index, inner.height as usize);
+        if !activate {
+            return;
+        }
+        let Some(node) = self.catalog.selected() else {
+            return;
+        };
+        if node.expandable {
+            self.catalog.toggle();
+        } else if let Some(value) = node.insert {
+            self.buffers.active_mut().insert(&value);
+            self.focus = Pane::Editor;
+            self.update_completions(false);
+        }
+    }
+
+    fn place_editor_cursor(&mut self, area: Rect, column: u16, row: u16, select: bool) {
+        let inner = render::panel_inner(area);
+        if !render::contains(inner, column, row) {
+            return;
+        }
+        let buffer = self.buffers.active();
+        let line_count = buffer.text.lines().count().max(1);
+        let line_width = line_count.to_string().len() as u16;
+        let line = (self.editor_scroll + row.saturating_sub(inner.y) as usize)
+            .min(line_count.saturating_sub(1));
+        let text_start = inner.x + line_width + 3;
+        let text_column = if column <= text_start {
+            self.editor_horizontal
+        } else {
+            self.editor_horizontal + column.saturating_sub(text_start) as usize
+        };
+        self.buffers
+            .active_mut()
+            .set_cursor(line, text_column, select);
+        self.completions.clear();
+        self.keep_cursor_visible();
+    }
+
+    fn click_results(&mut self, area: Rect, column: u16, row: u16) {
+        let inner = render::panel_inner(area);
+        if !render::contains(inner, column, row) {
+            return;
+        }
+        let visible_row = row.saturating_sub(inner.y) as usize;
+        let Some(row_index) = visible_row.checked_sub(2) else {
+            return;
+        };
+        let column_index = column.saturating_sub(inner.x) as usize / 21;
+        self.results.select_cell(
+            self.results.row_offset + row_index,
+            self.results.column_offset + column_index,
+        );
+    }
+
+    fn scroll_mouse(&mut self, areas: render::WorkbenchAreas, column: u16, row: u16, delta: isize) {
+        if areas
+            .catalog
+            .is_some_and(|pane| render::contains(pane, column, row))
+        {
+            self.focus = Pane::Catalog;
+            self.catalog.move_by(delta, 20);
+        } else if areas
+            .editor
+            .is_some_and(|pane| render::contains(pane, column, row))
+        {
+            self.focus = Pane::Editor;
+            self.buffers.active_mut().move_vertical(delta, false);
+            self.completions.clear();
+            self.keep_cursor_visible();
+        } else if areas
+            .results
+            .is_some_and(|pane| render::contains(pane, column, row))
+        {
+            self.focus = Pane::Results;
+            self.results.move_row(delta, 10);
         }
     }
 
@@ -859,7 +1027,7 @@ impl Workspace {
                 };
             }
             (KeyCode::F(5), false, false) => self.execute(true),
-            (KeyCode::Enter, true, false) => self.execute(false),
+            (KeyCode::F(9), false, false) | (KeyCode::Enter, true, false) => self.execute(false),
             (KeyCode::F(4), false, false) if self.focus == Pane::Editor => {
                 let formatted = sql::statement::format(&self.buffers.active().text);
                 self.buffers.active_mut().replace_all(formatted);
@@ -893,7 +1061,7 @@ impl Workspace {
                 }
             }
             (KeyCode::Char(' '), true, false) if self.focus == Pane::Editor => {
-                self.open_completions()
+                self.update_completions(true)
             }
             _ => self.on_pane_key(key, shift, ctrl),
         }
@@ -902,27 +1070,78 @@ impl Workspace {
     fn on_pane_key(&mut self, key: KeyEvent, shift: bool, ctrl: bool) {
         match self.focus {
             Pane::Editor => {
-                let buffer = self.buffers.active_mut();
-                match key.code {
-                    KeyCode::Char('z') if ctrl => buffer.undo(),
-                    KeyCode::Char('y') if ctrl => buffer.redo(),
-                    KeyCode::Char('a') if ctrl => buffer.select_all(),
-                    KeyCode::Left => buffer.move_horizontal(-1, shift),
-                    KeyCode::Right => buffer.move_horizontal(1, shift),
-                    KeyCode::Up => buffer.move_vertical(-1, shift),
-                    KeyCode::Down => buffer.move_vertical(1, shift),
-                    KeyCode::Home => buffer.home(shift),
-                    KeyCode::End => buffer.end(shift),
-                    KeyCode::Backspace => buffer.backspace(),
-                    KeyCode::Delete => buffer.delete(),
-                    KeyCode::Enter => buffer.insert("\n"),
-                    KeyCode::Tab => buffer.insert("    "),
-                    KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                        buffer.insert(&ch.to_string())
+                let completion_after_edit = {
+                    let buffer = self.buffers.active_mut();
+                    match key.code {
+                        KeyCode::Char('z') if ctrl => {
+                            buffer.undo();
+                            Some(true)
+                        }
+                        KeyCode::Char('y') if ctrl => {
+                            buffer.redo();
+                            Some(true)
+                        }
+                        KeyCode::Char('a') if ctrl => {
+                            buffer.select_all();
+                            Some(false)
+                        }
+                        KeyCode::Left => {
+                            buffer.move_horizontal(-1, shift);
+                            Some(false)
+                        }
+                        KeyCode::Right => {
+                            buffer.move_horizontal(1, shift);
+                            Some(false)
+                        }
+                        KeyCode::Up => {
+                            buffer.move_vertical(-1, shift);
+                            Some(false)
+                        }
+                        KeyCode::Down => {
+                            buffer.move_vertical(1, shift);
+                            Some(false)
+                        }
+                        KeyCode::Home => {
+                            buffer.home(shift);
+                            Some(false)
+                        }
+                        KeyCode::End => {
+                            buffer.end(shift);
+                            Some(false)
+                        }
+                        KeyCode::Backspace => {
+                            buffer.backspace();
+                            Some(true)
+                        }
+                        KeyCode::Delete => {
+                            buffer.delete();
+                            Some(true)
+                        }
+                        KeyCode::Enter => {
+                            buffer.insert("\n");
+                            Some(false)
+                        }
+                        KeyCode::Tab => {
+                            buffer.insert("    ");
+                            Some(false)
+                        }
+                        KeyCode::Char(ch)
+                            if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
+                        {
+                            buffer.insert(&ch.to_string());
+                            Some(true)
+                        }
+                        _ => None,
                     }
-                    _ => return,
+                };
+                let Some(completion_after_edit) = completion_after_edit else {
+                    return;
+                };
+                if completion_after_edit {
+                    self.update_completions(false);
+                } else {
+                    self.completions.clear();
                 }
-                self.completions.clear();
             }
             Pane::Catalog => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => self.catalog.move_by(-1, 20),
@@ -1216,23 +1435,23 @@ impl Workspace {
             KeyCode::Down => {
                 self.completion_index = (self.completion_index + 1).min(self.completions.len() - 1);
             }
-            KeyCode::Enter | KeyCode::Tab => {
-                let value = self.completions[self.completion_index].value.clone();
-                let buffer = self.buffers.active_mut();
-                let prefix = sql::statement::identifier_prefix(&buffer.text, buffer.cursor);
-                buffer.anchor = Some(prefix.start);
-                buffer.cursor = prefix.end;
-                buffer.insert(&value);
-                self.completions.clear();
-            }
+            KeyCode::Enter | KeyCode::Tab => self.accept_completion(self.completion_index),
             _ => return false,
         }
         true
     }
 
-    fn open_completions(&mut self) {
+    fn update_completions(&mut self, manual: bool) {
         let buffer = self.buffers.active();
-        let range = sql::statement::identifier_prefix(&buffer.text, buffer.cursor);
+        let range = if manual {
+            sql::statement::identifier_prefix(&buffer.text, buffer.cursor)
+        } else {
+            let Some(range) = automatic_completion_range(&buffer.text, buffer.cursor) else {
+                self.completions.clear();
+                return;
+            };
+            range
+        };
         let prefix = &buffer.text[range];
         self.completions = if let Some(catalog) = &self.catalog.catalog {
             catalog.completions(prefix)
@@ -1246,10 +1465,27 @@ impl Workspace {
                 })
                 .collect()
         };
+        if !manual {
+            self.completions
+                .retain(|item| !item.value.eq_ignore_ascii_case(prefix));
+        }
+        self.completions.truncate(8);
         self.completion_index = 0;
-        if self.completions.is_empty() {
+        if manual && self.completions.is_empty() {
             self.status = "autocomplete 후보가 없습니다".into();
         }
+    }
+
+    fn accept_completion(&mut self, index: usize) {
+        let Some(value) = self.completions.get(index).map(|item| item.value.clone()) else {
+            return;
+        };
+        let buffer = self.buffers.active_mut();
+        let prefix = sql::statement::identifier_prefix(&buffer.text, buffer.cursor);
+        buffer.anchor = Some(prefix.start);
+        buffer.cursor = prefix.end;
+        buffer.insert(&value);
+        self.completions.clear();
     }
 
     fn request_exit(&mut self) {
@@ -1290,6 +1526,27 @@ impl Workspace {
     pub(crate) fn current_selection(&self) -> Option<Range<usize>> {
         self.buffers.active().selection()
     }
+}
+
+fn automatic_completion_range(sql: &str, cursor: usize) -> Option<Range<usize>> {
+    let range = sql::statement::identifier_prefix(sql, cursor);
+    let prefix = &sql[range.clone()];
+    let member = prefix.rsplit('.').next().unwrap_or(prefix);
+    if member.chars().count() < 2 && !prefix.ends_with('.') {
+        return None;
+    }
+    let probe = sql[..cursor.min(sql.len())]
+        .char_indices()
+        .next_back()
+        .map(|(index, _)| index)?;
+    let blocked = sql::statement::tokens(sql).iter().any(|token| {
+        token.range.contains(&probe)
+            && matches!(
+                token.kind,
+                sql::statement::TokenKind::String | sql::statement::TokenKind::Comment
+            )
+    });
+    (!blocked).then_some(range)
 }
 
 fn profile_spec(profile: &sql::SqlConnectionProfile) -> sql::ProfileSpec {
@@ -1354,4 +1611,20 @@ fn spawn_reader(
         }
     });
     (rx, reader)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_completion_waits_for_a_useful_prefix_and_skips_literals() {
+        assert!(automatic_completion_range("s", 1).is_none());
+        assert_eq!(automatic_completion_range("se", 2), Some(0..2));
+        assert_eq!(
+            automatic_completion_range("select public.", 14),
+            Some(7..14)
+        );
+        assert!(automatic_completion_range("select 'se", 10).is_none());
+        assert!(automatic_completion_range("-- se", 5).is_none());
+    }
 }
