@@ -30,6 +30,11 @@ Step-by-step recipes (new project, `.env`, reset, backup, remote): [references/w
   `LINF_SQL_PASSWORD`. External profiles default to verified TLS, read-only access, no stored password, and no
   query text history. Writable external sessions require an explicit `read-write` profile plus exact name
   confirmation for that one session.
+- Managed administrator profiles require explicit user approval and a caller-selected local managed DB.
+  Use `sql connection add-managed-admin <name> --database <database>`; default is read-only.
+  Only add `--access read-write` for approved administration; each write session still requires
+  `--writable --confirm-profile <name>`. Credentials stay inside the existing encrypted vault.
+  Never extract the engine password, reset it after a failed registration, or substitute raw Docker.
 - Resource names come from command output, not guesses: project `acme` becomes database `acme_dev`, user
   `acme_user`, bucket `acme-dev`, but read `database.database_name` / `bucket.bucket_name` from the JSON.
 

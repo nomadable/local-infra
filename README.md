@@ -268,6 +268,23 @@ linf sql connection edit staging --query-timeout 60
 linf sql connection forget staging
 ```
 
+선택한 **managed local PostgreSQL DB**에 관리자 SQL 작업이 필요하면 CLI 전용 명령으로 별도 profile을
+등록할 수 있습니다. 기존 엔진 vault 자격 증명을 내부에서만 사용하며 원격/비관리 엔진과 non-loopback bind는 거부합니다.
+실제 DB 이름·관리자 username·superuser identity를 검사한 뒤에만 profile 전용 vault 사본을 저장합니다.
+비밀번호 입력/출력·DB/role 생성·비밀번호 변경은 하지 않습니다. profile 삭제는 엔진 credential을 지우지 않습니다.
+
+```sh
+# 기본 read-only. 관리 쓰기가 필요한 경우에만 --access read-write를 명시
+linf sql connection add-managed-admin acme-admin --database acme_dev
+linf sql connection add-managed-admin acme-bootstrap --database acme_dev --access read-write
+# read-write profile도 매 session에 명시적 승인이 필요
+linf sql exec acme-bootstrap --writable --confirm-profile acme-bootstrap --file -
+```
+
+이 profile은 PostgreSQL 관리자이므로 client read-only 모드는 DB 권한 격리 대체물이 아닙니다.
+승인된 로컬 bootstrap에만 사용하고 앱 runtime에는 프로젝트별 제한 role을 사용하세요.
+vault credential이 실제 엔진과 다르면 등록은 실패하며 profile/서버/password는 변경하지 않습니다.
+
 외부 writable session은 profile 자체가 `read-write`를 허용하고, 매번 정확한 profile 이름을
 다시 입력해야만 열립니다:
 

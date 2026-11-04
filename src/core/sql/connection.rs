@@ -136,6 +136,99 @@ fn external_access(
     Ok(AccessMode::ReadWrite)
 }
 
+/// Register only a caller-selected, loopback-bound managed local PostgreSQL DB.
+/// Copy into a profile-owned vault entry: forgetting/editing the profile must
+/// never remove or replace the engine's credential.
+pub async fn register_managed_admin(
+    ctx: &Ctx,
+    name: &str,
+    database_key: &str,
+    access: AccessMode,
+) -> Result<crate::core::sql::profile::SqlConnectionProfile> {
+    ctx.require_write_lock()?;
+    crate::core::sql::profile::validate_name(name)?;
+    if ctx.store.find_sql_profile(name.trim())?.is_some()
+        || ctx.store.find_database(name.trim())?.is_some()
+    {
+        return Err(Error::Conflict(format!(
+            "`{}` 이름이 이미 존재합니다.",
+            name.trim()
+        )));
+    }
+    if !ctx.secrets.persistent() {
+        return Err(Error::Refused(
+            "Managed administrator 등록에는 persistent vault가 필요합니다.".into(),
+        ));
+    }
+    let database = ctx.store.require_database(database_key)?;
+    let engine = ctx.store.get_engine(&database.engine_instance_id)?;
+    let target = ctx.store.require_target(&engine.target_id)?;
+    let spec = managed_admin_spec(name, &database, &engine, &target, access)?;
+    let password = ctx.secrets.get(&engine.credential_ref)?.filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::Refused(
+            "선택한 엔진의 관리자 자격 증명이 vault에 없습니다. 비밀번호는 변경하지 않았습니다.".into()
+        ))?;
+    let session = connect(resolve_external_spec(&spec, Some(password.clone()))?).await?;
+    let identity = session.client().query_one(
+        "SELECT current_database()::text, current_user::text, rolsuper FROM pg_roles WHERE rolname = current_user",
+        &[],
+    ).await.map_err(|error| postgres_failure("Managed administrator identity 검사에 실패했습니다", &error))?;
+    if identity.get::<_, String>(0) != spec.database
+        || identity.get::<_, String>(1) != spec.username
+        || !identity.get::<_, bool>(2)
+    {
+        return Err(Error::Refused(
+            "선택한 DB/엔진 관리자 identity가 일치하지 않습니다. profile을 저장하지 않았습니다."
+                .into(),
+        ));
+    }
+    crate::core::sql::profile::create(ctx, spec, Some(&password), true)
+}
+
+fn managed_admin_spec(
+    name: &str,
+    database: &crate::core::model::ManagedDatabase,
+    engine: &crate::core::model::EngineInstance,
+    target: &crate::core::model::Target,
+    access: AccessMode,
+) -> Result<ProfileSpec> {
+    use crate::core::model::EngineKind;
+    let loopback = engine
+        .bind_address
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback());
+    if target.is_remote()
+        || !engine.managed
+        || engine.engine != EngineKind::Postgres
+        || !loopback
+        || engine.target_id != target.id
+        || database.engine_instance_id != engine.id
+    {
+        return Err(Error::Refused(
+            "Managed administrator 등록은 loopback에 바인딩된 managed local PostgreSQL DB만 허용합니다.".into()
+        ));
+    }
+    let spec = ProfileSpec {
+        name: name.into(),
+        host: engine.bind_address.clone(),
+        port: engine.host_port,
+        database: database.database_name.clone(),
+        username: engine.admin_user.clone(),
+        tls_mode: TlsMode::Disable,
+        access_mode: access,
+        root_ca_path: None,
+        connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+        query_timeout_ms: DEFAULT_QUERY_TIMEOUT_MS,
+        application_name: "linf-sql-managed-admin".into(),
+        history_text: false,
+        preview_rows: DEFAULT_PREVIEW_ROWS,
+    };
+    spec.clone()
+        .into_profile("validation".into(), None)
+        .validate()?;
+    Ok(spec)
+}
+
 async fn resolve_managed(
     ctx: &Ctx,
     database_id: &str,
@@ -423,6 +516,100 @@ mod tests {
         assert_eq!(
             external_access("production", AccessMode::ReadWrite, &confirmed).unwrap(),
             AccessMode::ReadWrite
+        );
+    }
+
+    #[test]
+    fn managed_admin_scope_is_local_loopback_postgres_only() {
+        use crate::core::model::*;
+        let timestamp = crate::core::util::now();
+        let mut target = Target {
+            id: "local".into(),
+            kind: TargetKind::Local,
+            display_name: "local".into(),
+            host: None,
+            ssh_port: None,
+            ssh_username: None,
+            auth_type: None,
+            identity_path: None,
+            docker_command: "docker".into(),
+            host_key_fingerprint: None,
+            created_at: timestamp,
+            last_connected_at: None,
+        };
+        let mut engine = EngineInstance {
+            id: "engine".into(),
+            target_id: target.id.clone(),
+            engine: EngineKind::Postgres,
+            major_version: "17".into(),
+            image: "postgres:17".into(),
+            container_name: "managed".into(),
+            volume_name: "managed".into(),
+            bind_address: "127.0.0.1".into(),
+            host_port: 5432,
+            console_port: None,
+            admin_user: "linf_admin".into(),
+            credential_ref: "engine-secret".into(),
+            managed: true,
+            created_at: timestamp,
+        };
+        let database = ManagedDatabase {
+            id: "db".into(),
+            engine_instance_id: engine.id.clone(),
+            project_name: "chosen".into(),
+            database_name: "chosen_dev".into(),
+            username: "chosen_user".into(),
+            credential_ref: "project-secret".into(),
+            preferred_local_tunnel_port: None,
+            created_at: timestamp,
+            last_connection_test_at: None,
+            last_backup_at: None,
+        };
+        let spec =
+            managed_admin_spec("admin", &database, &engine, &target, AccessMode::ReadOnly).unwrap();
+        assert_eq!(spec.username, "linf_admin");
+        assert_eq!(spec.database, "chosen_dev");
+        assert_eq!(spec.access_mode, AccessMode::ReadOnly);
+        assert!(!spec.history_text);
+        let resolved = resolve_external_spec(&spec, Some("never-print-this".into())).unwrap();
+        assert!(!format!("{resolved:?}").contains("never-print-this"));
+        target.kind = TargetKind::Ssh;
+        assert!(
+            managed_admin_spec("admin", &database, &engine, &target, AccessMode::ReadWrite)
+                .is_err()
+        );
+        target.kind = TargetKind::Local;
+        for address in ["0.0.0.0", "::", "192.168.1.1", "localhost"] {
+            engine.bind_address = address.into();
+            assert!(managed_admin_spec(
+                "admin",
+                &database,
+                &engine,
+                &target,
+                AccessMode::ReadWrite
+            )
+            .is_err());
+        }
+        engine.bind_address = "::1".into();
+        assert!(
+            managed_admin_spec("admin", &database, &engine, &target, AccessMode::ReadWrite).is_ok()
+        );
+        engine.managed = false;
+        assert!(
+            managed_admin_spec("admin", &database, &engine, &target, AccessMode::ReadWrite)
+                .is_err()
+        );
+        engine.managed = true;
+        engine.engine = EngineKind::Minio;
+        assert!(
+            managed_admin_spec("admin", &database, &engine, &target, AccessMode::ReadWrite)
+                .is_err()
+        );
+        engine.engine = EngineKind::Postgres;
+        engine.id = "different-engine".into();
+        assert!(
+            managed_admin_spec("admin", &database, &engine, &target, AccessMode::ReadWrite)
+                .is_err()
         );
     }
 }

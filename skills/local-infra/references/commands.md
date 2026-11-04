@@ -65,6 +65,7 @@ respectively; fetch the new secret with `linf db env <database>` when the user n
 | `linf sql catalog <source>` | List PostgreSQL schemas, relations, columns, primary keys, and foreign keys. |
 | `linf sql history [--limit N]` | Read execution metadata. Query text is opt-in per external profile and is redacted before storage. |
 | `linf sql connection add <name> --host H --database D --user U [--port 5432] [--tls verify-full\\|disable] [--access read-only\\|read-write] [--secret-stdin] [--store-secret]` | Test an external PostgreSQL connection, then save the profile. Defaults: verified TLS, read-only, no stored password, no query text. |
+| `linf sql connection add-managed-admin <name> --database <managed-db> [--access read-only\|read-write]` | Register only a loopback-bound managed local PostgreSQL administrator profile using the existing engine vault credential internally. Tests actual DB/user/superuser before saving a profile-owned vault copy; default read-only, no SQL text history. No server/password mutations. |
 | `linf sql connection edit <name> […] [--replace-secret-stdin\\|--remove-secret]` | Test the proposed profile before replacing it. |
 | `linf sql connection list`, `test <name>`, `forget <name>` | Inspect, test, or remove external profiles. Forget also removes its vault secret. |
 

@@ -375,6 +375,15 @@ pub enum SqlConnectionCmd {
         #[arg(long)]
         store_secret: bool,
     },
+    /// 선택한 managed local DB의 엔진 관리자 자격 증명으로 검사하고 등록합니다.
+    /// 비밀번호는 기존 vault 내부에서만 사용하며 DB/role/password를 변경하지 않습니다.
+    AddManagedAdmin {
+        name: String,
+        #[arg(long)]
+        database: String,
+        #[arg(long, value_enum, default_value = "read-only")]
+        access: sql::AccessMode,
+    },
     /// 기존 connection 설정을 수정하고 다시 검사합니다.
     Edit {
         name: String,
@@ -1462,6 +1471,21 @@ async fn run_sql(cmd: SqlCmd, e: Emitter) -> Result<()> {
 
 async fn run_sql_connection(ctx: &Ctx, cmd: SqlConnectionCmd, e: Emitter) -> Result<()> {
     match cmd {
+        SqlConnectionCmd::AddManagedAdmin {
+            name,
+            database,
+            access,
+        } => {
+            let saved =
+                sql::connection::register_managed_admin(ctx, &name, &database, access).await?;
+            e.data(&saved, || {
+                println!(
+                    "Managed local administrator connection `{}`을(를) 검사하고 저장했습니다: {}",
+                    saved.name,
+                    saved.endpoint_label()
+                );
+            })
+        }
         SqlConnectionCmd::Add {
             name,
             host,
@@ -2387,6 +2411,44 @@ mod tests {
     }
 
     #[test]
+    fn managed_admin_registration_requires_database_and_defaults_read_only() {
+        assert!(
+            Cli::try_parse_from(["linf", "sql", "connection", "add-managed-admin", "admin"])
+                .is_err()
+        );
+        for (extra, expected) in [
+            (vec![], sql::AccessMode::ReadOnly),
+            (vec!["--access", "read-write"], sql::AccessMode::ReadWrite),
+        ] {
+            let mut args = vec![
+                "linf",
+                "sql",
+                "connection",
+                "add-managed-admin",
+                "admin",
+                "--database",
+                "chosen_dev",
+            ];
+            args.extend(extra);
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Some(Command::Sql {
+                cmd:
+                    SqlCmd::Connection {
+                        cmd:
+                            SqlConnectionCmd::AddManagedAdmin {
+                                access, database, ..
+                            },
+                    },
+            }) = cli.command
+            else {
+                panic!("expected managed admin command");
+            };
+            assert_eq!(access, expected);
+            assert_eq!(database, "chosen_dev");
+        }
+    }
+
+    #[test]
     fn every_palette_command_has_a_matching_cli_subcommand() {
         let cli_names = Command::palette_names();
         for (name, action) in Keymap::defaults().palette_entries() {
@@ -2436,9 +2498,10 @@ mod tests {
         assert!(!cli.yes);
     }
 
-    /// The other direction of PRD §7.10: anything that operates TUI-managed
-    /// resources is available from the command palette. Output-only tooling,
-    /// self-update, and Agent Skill installation are intentionally CLI-only.
+    /// The other direction of PRD §7.10: ordinary TUI-managed resources have a
+    /// palette entry. Administrative credential registration is deliberately
+    /// CLI-only, requiring an explicit database selector rather than UI selection.
+    /// Output-only tooling, self-update, and skill installation are CLI-only too.
     #[test]
     fn every_cli_subcommand_is_reachable_from_the_palette() {
         let palette: Vec<String> = Keymap::defaults()
@@ -2446,7 +2509,12 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        let exempt = ["completions", "skill.install", "update"];
+        let exempt = [
+            "completions",
+            "skill.install",
+            "update",
+            "sql.connection.add-managed-admin",
+        ];
         let missing: Vec<String> = Command::palette_names()
             .into_iter()
             .filter(|name| !exempt.contains(&name.as_str()))
