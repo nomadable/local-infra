@@ -232,6 +232,40 @@ pub async fn role_exists(x: &Executor, e: &EngineInstance, name: &str) -> Result
     Ok(psql_scalar(x, e, &sql).await? == "1")
 }
 
+/// Whether dropping `role` would affect dependencies outside `database`.
+/// A missing target database must not hide dependencies in other databases.
+pub async fn role_has_external_dependencies(
+    x: &Executor,
+    e: &EngineInstance,
+    database: &str,
+    role: &str,
+) -> Result<bool> {
+    let sql = format!(
+        "WITH target AS (\
+             SELECT (SELECT oid FROM pg_database WHERE datname = {database}) AS db_oid, \
+                    (SELECT oid FROM pg_roles WHERE rolname = {role}) AS role_oid\
+         ) \
+         SELECT EXISTS (\
+             SELECT 1 FROM pg_shdepend d CROSS JOIN target t \
+             WHERE d.refclassid = 'pg_authid'::regclass AND d.refobjid = t.role_oid \
+               AND d.dbid IS DISTINCT FROM t.db_oid \
+               AND NOT (d.classid = 'pg_database'::regclass \
+                        AND d.objid IS NOT DISTINCT FROM t.db_oid)\
+         )::int;",
+        database = quote_literal(database),
+        role = quote_literal(role),
+    );
+    match psql_scalar(x, e, &sql).await?.as_str() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(Error::failed(
+            "계정의 다른 리소스 의존성을 확인하지 못했습니다",
+            "서버가 예상하지 못한 검사 결과를 반환했습니다.",
+            "엔진 상태를 확인한 뒤 다시 시도하세요.",
+        )),
+    }
+}
+
 pub async fn list_database_names(x: &Executor, e: &EngineInstance) -> Result<Vec<String>> {
     let out = psql(
         x,
@@ -247,15 +281,32 @@ pub async fn list_database_names(x: &Executor, e: &EngineInstance) -> Result<Vec
         .collect())
 }
 
-/// True when `database` holds at least one relation outside the system
-/// schemas — the check behind the restore overwrite guard (BAK-006).
+/// Detect database objects even when a database contains no tables. An
+/// unparseable inspection result is an error, never evidence of emptiness.
 pub async fn has_user_objects(x: &Executor, e: &EngineInstance, database: &str) -> Result<bool> {
-    let sql = "SELECT count(*) FROM pg_class c \
-               JOIN pg_namespace n ON n.oid = c.relnamespace \
-               WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
-                 AND n.nspname NOT LIKE 'pg_toast%' \
-                 AND n.nspname NOT LIKE 'pg_temp%' \
-                 AND c.relkind IN ('r', 'p', 'm', 'v', 'S', 'f');";
+    let sql = "SELECT (\
+               EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                       WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
+                         AND n.nspname NOT LIKE 'pg!_%' ESCAPE '!' \
+                         AND c.relkind IN ('r', 'p', 'm', 'v', 'S', 'f')) \
+               OR EXISTS (SELECT 1 FROM pg_namespace n \
+                          WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'public') \
+                            AND n.nspname NOT LIKE 'pg!_%' ESCAPE '!') \
+               OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                          WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
+                            AND n.nspname NOT LIKE 'pg!_%' ESCAPE '!') \
+               OR EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+                          WHERE t.typtype IN ('c', 'd', 'e', 'r', 'm') \
+                            AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+                            AND n.nspname NOT LIKE 'pg!_%' ESCAPE '!') \
+               OR EXISTS (SELECT 1 FROM pg_largeobject_metadata) \
+               OR EXISTS (SELECT 1 FROM pg_extension WHERE extname <> 'plpgsql') \
+               OR EXISTS (SELECT 1 FROM pg_foreign_data_wrapper) \
+               OR EXISTS (SELECT 1 FROM pg_foreign_server) \
+               OR EXISTS (SELECT 1 FROM pg_event_trigger) \
+               OR EXISTS (SELECT 1 FROM pg_publication) \
+               OR EXISTS (SELECT 1 FROM pg_subscription)\
+               )::int;";
     let out = run_sql(
         x,
         e,
@@ -265,7 +316,15 @@ pub async fn has_user_objects(x: &Executor, e: &EngineInstance, database: &str) 
         "엔진이 실행 중인지 확인한 뒤 다시 시도하세요.",
     )
     .await?;
-    Ok(first_value(&out).parse::<i64>().unwrap_or(0) > 0)
+    match first_value(&out).as_str() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(Error::failed(
+            "대상 DB의 기존 객체를 확인하지 못했습니다",
+            "서버가 예상하지 못한 검사 결과를 반환했습니다.",
+            "엔진 상태를 확인한 뒤 다시 시도하세요.",
+        )),
+    }
 }
 
 /// `None` whenever the value cannot be read — a stopped engine yields empty
@@ -326,6 +385,12 @@ pub struct DbSpec {
     pub owner: String,
     pub encoding: String,
     pub locale: String,
+}
+/// Resources whose CREATE statements this operation confirmed.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CreationProgress {
+    pub role_created: bool,
+    pub database_created: bool,
 }
 
 /// DB-002: a project role may log in and own its own database, nothing more.
@@ -489,27 +554,40 @@ pub async fn create_database_and_role(
     e: &EngineInstance,
     s: &DbSpec,
     password: &str,
+    progress: &mut CreationProgress,
 ) -> Result<()> {
-    let bootstrap = format!(
-        "{}\n{}\n{}\n",
-        create_role_sql(&s.owner, password),
-        create_database_sql(s),
-        database_grants_sql(&s.database, &s.owner),
-    );
+    create_role(x, e, &s.owner, password).await?;
+    progress.role_created = true;
     run_sql(
         x,
         e,
         MAINTENANCE_DB,
-        &bootstrap,
-        format!(
-            "DB `{}`와 계정 `{}`을(를) 만들지 못했습니다",
-            s.database, s.owner
-        )
-        .as_str(),
+        &create_database_sql(s),
+        format!("DB `{}`을(를) 만들지 못했습니다", s.database).as_str(),
         "이름 중복 여부와 엔진 상태를 확인한 뒤 다시 시도하세요.",
     )
     .await?;
+    progress.database_created = true;
+    grant_database(x, e, &s.database, &s.owner).await?;
     grant_schema(x, e, &s.database, &s.owner).await
+}
+
+async fn grant_database(
+    x: &Executor,
+    e: &EngineInstance,
+    database: &str,
+    owner: &str,
+) -> Result<()> {
+    run_sql(
+        x,
+        e,
+        MAINTENANCE_DB,
+        &database_grants_sql(database, owner),
+        format!("DB `{database}`의 권한을 설정하지 못했습니다").as_str(),
+        "엔진 관리자 계정 권한을 확인한 뒤 다시 시도하세요.",
+    )
+    .await?;
+    Ok(())
 }
 
 async fn grant_schema(x: &Executor, e: &EngineInstance, database: &str, owner: &str) -> Result<()> {
@@ -552,6 +630,7 @@ pub async fn create_database_owned_by(
     e: &EngineInstance,
     database: &str,
     owner: &str,
+    progress: &mut CreationProgress,
 ) -> Result<()> {
     let spec = DbSpec {
         database: database.to_string(),
@@ -559,20 +638,17 @@ pub async fn create_database_owned_by(
         encoding: "UTF8".into(),
         locale: "C".into(),
     };
-    let sql = format!(
-        "{}\n{}\n",
-        create_database_sql(&spec),
-        database_grants_sql(database, owner)
-    );
     run_sql(
         x,
         e,
         MAINTENANCE_DB,
-        &sql,
+        &create_database_sql(&spec),
         format!("DB `{database}`을(를) 만들지 못했습니다").as_str(),
         "같은 이름의 DB가 이미 있는지 확인하세요.",
     )
     .await?;
+    progress.database_created = true;
+    grant_database(x, e, database, owner).await?;
     grant_schema(x, e, database, owner).await
 }
 
@@ -584,22 +660,19 @@ pub async fn create_database_from_template(
     database: &str,
     owner: &str,
     template: &str,
+    progress: &mut CreationProgress,
 ) -> Result<()> {
-    let sql = format!(
-        "{}\n{}\n",
-        create_database_from_template_sql(database, owner, template),
-        database_grants_sql(database, owner),
-    );
     run_sql(
         x,
         e,
         MAINTENANCE_DB,
-        &sql,
+        &create_database_from_template_sql(database, owner, template),
         format!("DB `{template}`을(를) `{database}`(으)로 복제하지 못했습니다").as_str(),
         "원본 DB에 연결된 세션을 모두 종료한 뒤 다시 시도하세요.",
     )
     .await?;
-    Ok(())
+    progress.database_created = true;
+    grant_database(x, e, database, owner).await
 }
 
 /// Make `owner` the owner of every user object in `database`, then hand the
@@ -656,6 +729,44 @@ pub async fn drop_database_and_role(
     )
     .await?;
     Ok(())
+}
+
+/// Roll back only resources whose creation this operation confirmed.
+pub async fn drop_created_resources(
+    x: &Executor,
+    e: &EngineInstance,
+    database: &str,
+    role: &str,
+    progress: &CreationProgress,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    if progress.database_created {
+        let sql = format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = {} AND pid <> pg_backend_pid();\n\
+             DROP DATABASE IF EXISTS {};",
+            quote_literal(database),
+            quote_ident(database)
+        );
+        if let Err(err) = psql(x, e, &sql).await {
+            failures.push(format!("DB `{database}`: {}", err.as_diagnostic().what));
+        }
+    }
+    if progress.role_created {
+        let sql = format!("DROP ROLE IF EXISTS {};", quote_ident(role));
+        if let Err(err) = psql(x, e, &sql).await {
+            failures.push(format!("계정 `{role}`: {}", err.as_diagnostic().what));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::failed(
+            "생성한 리소스를 정리하지 못했습니다",
+            failures.join("; "),
+            "남은 DB와 계정을 확인한 뒤 필요하면 직접 정리하세요.",
+        ))
+    }
 }
 
 /// DB-009: rotate one project's password without touching its privileges.
@@ -787,17 +898,19 @@ pub fn dump_argv(
         BackupFormat::Custom => inner.push("-Fc".into()),
         // `Objects` is an object-storage archive; `bucket` owns that path, and
         // routing one here would silently produce an empty SQL dump.
-        BackupFormat::Plain | BackupFormat::Objects => inner.push("--format=plain".into()),
+        BackupFormat::Plain | BackupFormat::Objects => {
+            inner.push("--format=plain".into());
+            inner.push("--no-owner".into());
+        }
     }
     docker::exec_argv(docker_bin, &e.container_name, Some(OS_USER), &[], &inner)
 }
 
 /// Full argv, `docker exec` prefix included, reading the dump from stdin.
 ///
-/// A custom archive lands owned by the admin role (`--no-owner --role`),
-/// because the dump's original owner need not exist on this engine; a plain
-/// dump carries its own `ALTER … OWNER TO` statements. Either way the caller
-/// normalises ownership afterwards with [`take_ownership`].
+/// Custom archives suppress original ownership at restore time; plain dumps
+/// made by this application suppress it at dump time. Afterwards the caller
+/// normalises ownership with [`take_ownership`].
 pub fn restore_argv(
     docker_bin: &str,
     e: &EngineInstance,
@@ -812,6 +925,7 @@ pub fn restore_argv(
             "-d".into(),
             database.to_string(),
             "--no-owner".into(),
+            "--exit-on-error".into(),
             format!("--role={}", e.admin_user),
         ],
         // Object archives belong to a MinIO engine; `bucket` owns that path.
@@ -1096,7 +1210,8 @@ mod tests {
     #[test]
     fn dump_argv_plain_format() {
         let argv = dump_argv("docker", &engine(), "letsbid_dev", BackupFormat::Plain);
-        assert_eq!(argv.last().unwrap(), "--format=plain");
+        assert!(argv.contains(&"--format=plain".to_string()));
+        assert!(argv.contains(&"--no-owner".to_string()));
         assert!(argv.contains(&"pg_dump".to_string()));
     }
 
@@ -1118,6 +1233,7 @@ mod tests {
                 "-d",
                 "letsbid_dev",
                 "--no-owner",
+                "--exit-on-error",
                 "--role=linf_admin",
             ]
         );
@@ -1211,5 +1327,112 @@ mod tests {
     fn first_value_takes_the_first_non_empty_line() {
         assert_eq!(first_value("\n\n 42 \n7\n"), "42");
         assert_eq!(first_value(""), "");
+    }
+
+    #[cfg(unix)]
+    fn fake_docker(dir: &std::path::Path) -> Executor {
+        use std::os::unix::fs::PermissionsExt;
+        let role = dir.join("role");
+        let database = dir.join("database");
+        let fail_grants = dir.join("fail_grants");
+        let program = dir.join("docker");
+        let quote = |p: &std::path::Path| crate::core::util::shell_quote(&p.display().to_string());
+        let script = format!(
+            r#"#!/bin/sh
+sql=$(cat)
+case "$sql" in
+  "CREATE ROLE "*) [ ! -e {role} ] || exit 1; printf owned > {role} ;;
+  "CREATE DATABASE "*) [ ! -e {database} ] || exit 1; printf owned > {database} ;;
+  "REVOKE ALL ON DATABASE "*) [ ! -e {fail_grants} ] || exit 1 ;;
+  *"DROP DATABASE IF EXISTS "*) rm -f {database} ;;
+  "DROP ROLE IF EXISTS "*) rm -f {role} ;;
+esac
+"#,
+            role = quote(&role),
+            database = quote(&database),
+            fail_grants = quote(&fail_grants),
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Executor::Local {
+            docker: program.display().to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn creation_rollback_preserves_resources_created_by_other_jobs() {
+        for scenario in ["role conflict", "database conflict", "grant failure"] {
+            let dir = tempfile::tempdir().unwrap();
+            let role = dir.path().join("role");
+            let database = dir.path().join("database");
+            match scenario {
+                "role conflict" => std::fs::write(&role, b"other role").unwrap(),
+                "database conflict" => std::fs::write(&database, b"other database").unwrap(),
+                _ => std::fs::write(dir.path().join("fail_grants"), b"fail").unwrap(),
+            }
+            let x = fake_docker(dir.path());
+            let e = engine();
+            let spec = spec();
+            let mut progress = CreationProgress::default();
+            assert!(
+                create_database_and_role(&x, &e, &spec, "password", &mut progress)
+                    .await
+                    .is_err(),
+                "{scenario}"
+            );
+            drop_created_resources(&x, &e, &spec.database, &spec.owner, &progress)
+                .await
+                .unwrap();
+            if scenario == "role conflict" {
+                assert_eq!(std::fs::read(&role).unwrap(), b"other role");
+            } else {
+                assert!(!role.exists(), "{scenario}");
+            }
+            if scenario == "database conflict" {
+                assert_eq!(std::fs::read(&database).unwrap(), b"other database");
+            } else {
+                assert!(!database.exists(), "{scenario}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn template_grant_failure_rolls_back_only_created_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("fail_grants"), b"fail").unwrap();
+        let x = fake_docker(dir.path());
+        let e = engine();
+        let mut progress = CreationProgress::default();
+        create_role(&x, &e, "copy_user", "password").await.unwrap();
+        progress.role_created = true;
+        assert!(create_database_from_template(
+            &x,
+            &e,
+            "copy_dev",
+            "copy_user",
+            "source_dev",
+            &mut progress
+        )
+        .await
+        .is_err());
+        drop_created_resources(&x, &e, "copy_dev", "copy_user", &progress)
+            .await
+            .unwrap();
+        assert!(!dir.path().join("role").exists());
+        assert!(!dir.path().join("database").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unexpected_dependency_inspection_result_never_allows_role_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let x = fake_docker(dir.path());
+        assert!(
+            role_has_external_dependencies(&x, &engine(), "missing_db", "user")
+                .await
+                .is_err()
+        );
     }
 }

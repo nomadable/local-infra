@@ -41,7 +41,7 @@ pub enum Intent {
         fingerprint: String,
     },
     /// Destroy every managed engine and wipe registration (`linf reset`).
-    Reset,
+    Reset(crate::core::engine::ResetSelection),
     /// Quit while work is in flight (requirement 10).
     Quit,
 }
@@ -58,7 +58,7 @@ impl Intent {
             } else {
                 engine.container_name.clone()
             }),
-            Intent::Reset => Some("reset".to_string()),
+            Intent::Reset(_) => Some("reset".to_string()),
             Intent::ForgetResource(_)
             | Intent::ForgetTarget(_)
             | Intent::StopTunnel(_)
@@ -81,7 +81,7 @@ impl Intent {
             Intent::StopTunnel(_) => "터널 중지".to_string(),
             Intent::RestoreBackup { .. } => "백업 복원".to_string(),
             Intent::AddSshTarget { .. } => "SSH 호스트 키 확인".to_string(),
-            Intent::Reset => "전체 초기화".to_string(),
+            Intent::Reset(_) => "전체 초기화".to_string(),
             Intent::Quit => "종료".to_string(),
         }
     }
@@ -89,7 +89,7 @@ impl Intent {
     /// The label on the affirmative button.
     pub fn verb(&self) -> &'static str {
         match self {
-            Intent::DropResource(_) | Intent::RemoveEngine { .. } | Intent::Reset => "삭제",
+            Intent::DropResource(_) | Intent::RemoveEngine { .. } | Intent::Reset(_) => "삭제",
             Intent::ForgetResource(_) | Intent::ForgetTarget(_) => "등록 해제",
             Intent::StopTunnel(_) => "중지",
             Intent::RestoreBackup { .. } => "복원",

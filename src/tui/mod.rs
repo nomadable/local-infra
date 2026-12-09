@@ -134,6 +134,7 @@ struct App {
     toast: Option<(Toast, u16)>,
     tick: usize,
     jobs: Jobs,
+    reset_job: Option<u64>,
     quit: bool,
     hits: hit::Hits,
     /// After registering the local target, open the create form.
@@ -171,6 +172,7 @@ impl App {
             toast: None,
             tick: 0,
             jobs,
+            reset_job: None,
             quit: false,
             hits: hit::Hits::default(),
             pending_open_form: false,
@@ -314,6 +316,9 @@ impl App {
         }
     }
     fn on_event(&mut self, event: Event) {
+        if self.reset_job.is_some() {
+            return;
+        }
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
             Event::Mouse(mouse) => self.on_mouse(mouse),
@@ -1135,6 +1140,9 @@ impl App {
     }
 
     fn on_done(&mut self, id: u64, result: Result<Outcome>) {
+        if self.reset_job == Some(id) {
+            self.reset_job = None;
+        }
         let job = self.jobs.take(id);
         let quiet = job.as_ref().is_some_and(|j| j.quiet);
         match result {
@@ -1367,6 +1375,10 @@ impl App {
     }
 
     fn submit_form(&mut self, mut form: Box<Form>) {
+        if form.running {
+            self.modal = Some(Modal::Form(form));
+            return;
+        }
         if !form.is_valid() {
             let problem = form
                 .first_error()
@@ -1561,19 +1573,23 @@ impl App {
                 self.jobs.cancel_all();
                 self.quit = true;
             }
-            Intent::Reset => {
-                self.jobs.spawn(
+            Intent::Reset(selection) => {
+                if self.jobs.busy() {
+                    self.notify("진행 중인 작업이 끝난 뒤 초기화하세요", true);
+                    return;
+                }
+                self.reset_job = Some(self.jobs.spawn(
                     "전체 초기화",
                     self.ctx.clone(),
                     false,
                     move |ctx, reporter, _| async move {
-                        let report = engine::reset_all(&ctx, &reporter).await?;
+                        let report = engine::reset_all(&ctx, &selection, &reporter).await?;
                         Ok(Outcome::Note(format!(
                             "초기화했습니다. 엔진 {}개, Target {}개 삭제",
                             report.engines_removed, report.targets_removed
                         )))
                     },
-                );
+                ));
             }
             Intent::AddSshTarget { spec, fingerprint } => {
                 let name = spec.display_name.clone();
@@ -1666,17 +1682,30 @@ impl App {
                     self.ctx.clone(),
                     false,
                     move |ctx, reporter, cancel| async move {
-                        match resource {
+                        if record.status != crate::core::model::BackupStatus::Ok
+                            || !backup::verify(&ctx, &record).await?
+                        {
+                            return Err(Error::Refused("완료되고 무결성이 확인된 백업만 복원할 수 있습니다.".into()));
+                        }
+                        let retained = match resource {
                             Resource::Database(view) => {
                                 backup::restore(&ctx, &path, &view, overwrite, &reporter, &cancel)
                                     .await?
                             }
                             Resource::Bucket(view) => {
                                 bucket::restore(&ctx, &path, &view, overwrite, &reporter, &cancel)
-                                    .await?
+                                    .await?;
+                                None
                             }
+                        };
+                        if let Some(name) = retained {
+                            Ok(Outcome::Report {
+                                title: "복원 완료".to_string(),
+                                body: format!("복원을 완료했습니다. 이전 DB는 `{name}` 이름으로 보존되었으며 연결이 비활성화되어 있습니다.\n\n관리자 연결에서 실행:\nALTER DATABASE \"{name}\" WITH ALLOW_CONNECTIONS true;\n\n그 후 기존 계정으로 해당 DB에 접속하세요."),
+                            })
+                        } else {
+                            Ok(Outcome::Note("복원을 완료했습니다".to_string()))
                         }
-                        Ok(Outcome::Note("복원을 완료했습니다".to_string()))
                     },
                 );
             }
@@ -2052,6 +2081,10 @@ impl App {
         let Some(record) = self.snapshot.backups.get(index).cloned() else {
             return;
         };
+        if record.status != crate::core::model::BackupStatus::Ok || record.checksum.is_empty() {
+            self.notify("완료되고 체크섬이 기록된 백업만 복원할 수 있습니다", true);
+            return;
+        }
         let Some(resource) = self.snapshot.find_resource(&record.resource_id).cloned() else {
             self.notify("이 백업의 대상 리소스가 등록되어 있지 않습니다", true);
             return;
@@ -2060,9 +2093,17 @@ impl App {
             .step_detailed(
                 crate::core::plan::StepKind::Destroy,
                 format!("{} 에 복원", resource.name()),
-                "기존 객체와 이름이 겹치면 덮어씁니다.",
+                match &resource {
+                    Resource::Database(_) => "대상 DB 전체를 백업으로 교체하고 기존 DB는 별도 이름으로 보존합니다. 추가 저장 공간이 필요합니다.",
+                    Resource::Bucket(_) => "기존 객체와 이름이 겹치면 덮어씁니다.",
+                },
             )
             .warn("복원은 되돌릴 수 없습니다. 필요하면 먼저 백업하세요.");
+        let plan = if matches!(&resource, Resource::Database(_)) {
+            plan.warn("덤프는 관리자 권한으로 실행됩니다. 신뢰하는 출처의 백업만 복원하세요.")
+        } else {
+            plan
+        };
         self.modal = Some(Modal::Confirm(Box::new(Confirm::new(
             plan,
             Intent::RestoreBackup {
@@ -2234,22 +2275,20 @@ impl App {
     }
 
     fn confirm_reset(&mut self) {
-        use crate::core::plan::{Plan, StepKind};
-        let mut plan = Plan::new("모든 등록과 관리 컨테이너를 삭제합니다");
-        if self.snapshot.engines.is_empty() {
-            plan = plan.step(StepKind::Verify, "등록된 엔진 없음");
+        if self.jobs.busy() {
+            self.notify("진행 중인 작업이 끝난 뒤 초기화하세요", true);
+            return;
         }
-        for overview in &self.snapshot.engines {
-            plan = plan.step_detailed(
-                StepKind::Destroy,
-                format!("{} 삭제", overview.engine.container_name),
-                format!("볼륨 {} 포함", overview.engine.volume_name),
-            );
+        match engine::prepare_reset(&self.ctx) {
+            Ok(selection) => {
+                let plan = selection.plan.clone();
+                self.modal = Some(Modal::Confirm(Box::new(Confirm::new(
+                    plan,
+                    Intent::Reset(selection),
+                ))));
+            }
+            Err(error) => self.notify(error.to_string(), true),
         }
-        plan = plan
-            .warn("이 앱이 만든 PostgreSQL / MinIO 데이터가 영구 삭제됩니다.")
-            .warn("등록된 Target, DB, 버킷, 터널 기록도 함께 지웁니다.");
-        self.modal = Some(Modal::Confirm(Box::new(Confirm::new(plan, Intent::Reset))));
     }
 
     fn open_ssh_form(&mut self) {
@@ -2915,6 +2954,33 @@ mod smoke {
         key(&mut app, 'x');
         assert!(app.modal.is_none());
         assert!(app.toast.is_some());
+    }
+
+    #[test]
+    fn incomplete_or_unverified_backups_cannot_open_restore_confirmation() {
+        let (mut app, _dir) = app();
+        app.snapshot.backups[0].status = crate::core::model::BackupStatus::Running;
+        key(&mut app, Screen::Backups.digit());
+        app.restore_backup();
+        assert!(app.modal.is_none());
+        assert!(app.toast.is_some());
+
+        app.snapshot.backups[0].status = crate::core::model::BackupStatus::Ok;
+        app.snapshot.backups[0].checksum.clear();
+        app.restore_backup();
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn reset_in_progress_blocks_interactive_commands() {
+        let (mut app, _dir) = app();
+        app.reset_job = Some(1);
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('n'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.modal.is_none());
+        assert!(!app.jobs.busy());
     }
 
     #[test]

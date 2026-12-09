@@ -351,6 +351,32 @@ CREATE INDEX IF NOT EXISTS sql_history_recent
         })
     }
 
+    /// Remove an engine and its resource metadata in one transaction.
+    pub fn delete_engine_with_metadata(&self, id: &str) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for table in ["tunnels", "backups"] {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table}
+                         WHERE (resource_kind='database' AND resource_id IN
+                                (SELECT id FROM databases WHERE engine_instance_id=?1))
+                            OR (resource_kind='bucket' AND resource_id IN
+                                (SELECT id FROM buckets WHERE engine_instance_id=?1))"
+                    ),
+                    params![id],
+                )?;
+            }
+            if tx.execute("DELETE FROM engines WHERE id=?1", params![id])? == 0 {
+                return Err(Error::NotFound(format!(
+                    "엔진 `{id}`을(를) 찾을 수 없습니다."
+                )));
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub fn list_engines(&self) -> Result<Vec<EngineInstance>> {
         self.with(|c| {
             let mut stmt =
@@ -455,6 +481,21 @@ CREATE INDEX IF NOT EXISTS sql_history_recent
                 return Err(Error::NotFound(format!(
                     "DB `{}`을(를) 찾을 수 없습니다.",
                     d.id
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn update_database_backup_time(&self, id: &str, timestamp: &DateTime<Utc>) -> Result<()> {
+        self.with(|c| {
+            let n = c.execute(
+                "UPDATE databases SET last_backup_at=?2 WHERE id=?1",
+                params![id, ts(timestamp)],
+            )?;
+            if n == 0 {
+                return Err(Error::NotFound(format!(
+                    "DB `{id}`을(를) 찾을 수 없습니다."
                 )));
             }
             Ok(())
@@ -601,6 +642,21 @@ CREATE INDEX IF NOT EXISTS sql_history_recent
                 return Err(Error::NotFound(format!(
                     "버킷 `{}`을(를) 찾을 수 없습니다.",
                     b.id
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn update_bucket_backup_time(&self, id: &str, timestamp: &DateTime<Utc>) -> Result<()> {
+        self.with(|c| {
+            let n = c.execute(
+                "UPDATE buckets SET last_backup_at=?2 WHERE id=?1",
+                params![id, ts(timestamp)],
+            )?;
+            if n == 0 {
+                return Err(Error::NotFound(format!(
+                    "버킷 `{id}`을(를) 찾을 수 없습니다."
                 )));
             }
             Ok(())
@@ -1391,5 +1447,158 @@ mod tests {
         assert_eq!(all.len(), 1, "upsert must not duplicate");
         assert_eq!(all[0].steps.len(), 3);
         assert_eq!(all[0].status, ActivityStatus::Ok);
+    }
+
+    #[test]
+    fn engine_metadata_cleanup_is_atomic_and_scoped_to_the_resource_kind() {
+        let store = Store::open_in_memory().unwrap();
+        let target = local_target("local");
+        store.insert_target(&target).unwrap();
+        let selected = engine(&target.id);
+        let mut other = engine(&target.id);
+        other.major_version = "16".into();
+        store.insert_engine(&selected).unwrap();
+        store.insert_engine(&other).unwrap();
+        let database = database(&selected.id, "project");
+        store.insert_database(&database).unwrap();
+        let bucket = ManagedBucket {
+            id: database.id.clone(),
+            engine_instance_id: other.id.clone(),
+            project_name: "other".into(),
+            bucket_name: "other-assets".into(),
+            access_key: "other-access".into(),
+            credential_ref: "other-secret".into(),
+            preferred_local_tunnel_port: None,
+            created_at: now(),
+            last_connection_test_at: None,
+            last_backup_at: None,
+        };
+        store.insert_bucket(&bucket).unwrap();
+        for kind in [ResourceKind::Database, ResourceKind::Bucket] {
+            store
+                .upsert_tunnel(&TunnelSession {
+                    id: new_id(),
+                    resource_id: database.id.clone(),
+                    resource_kind: kind,
+                    local_host: "127.0.0.1".into(),
+                    local_port: 10000,
+                    remote_host: "127.0.0.1".into(),
+                    remote_port: 5432,
+                    pid: None,
+                    pid_file_path: String::new(),
+                    status: TunnelStatus::Stopped,
+                    started_at: now(),
+                    stopped_at: None,
+                })
+                .unwrap();
+            store
+                .insert_backup(&BackupRecord {
+                    id: new_id(),
+                    resource_id: database.id.clone(),
+                    resource_kind: kind,
+                    storage_location: "/tmp".into(),
+                    file_name: "test-backup".into(),
+                    format: if kind == ResourceKind::Database {
+                        BackupFormat::Custom
+                    } else {
+                        BackupFormat::Objects
+                    },
+                    size: 1,
+                    checksum: "checksum".into(),
+                    status: BackupStatus::Ok,
+                    created_at: now(),
+                })
+                .unwrap();
+        }
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER block_engine_delete BEFORE DELETE ON engines
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(store.delete_engine_with_metadata(&selected.id).is_err());
+        assert!(store.get_engine(&selected.id).is_ok());
+        assert_eq!(
+            store.list_databases_for_engine(&selected.id).unwrap().len(),
+            1
+        );
+        assert_eq!(store.list_tunnels().unwrap().len(), 2);
+        assert_eq!(store.list_backups(None).unwrap().len(), 2);
+
+        store
+            .with(|c| {
+                c.execute_batch("DROP TRIGGER block_engine_delete")?;
+                Ok(())
+            })
+            .unwrap();
+        store.delete_engine_with_metadata(&selected.id).unwrap();
+        assert!(store.get_engine(&selected.id).is_err());
+        assert_eq!(
+            store.list_buckets_for_engine(&other.id).unwrap(),
+            vec![bucket]
+        );
+        let tunnels = store.list_tunnels().unwrap();
+        let backups = store.list_backups(None).unwrap();
+        assert_eq!(tunnels.len(), 1);
+        assert_eq!(tunnels[0].resource_kind, ResourceKind::Bucket);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].resource_kind, ResourceKind::Bucket);
+    }
+
+    #[test]
+    fn backup_timestamps_do_not_overwrite_newer_database_or_bucket_fields() {
+        let store = Store::open_in_memory().unwrap();
+        let target = local_target("local");
+        store.insert_target(&target).unwrap();
+        let engine = engine(&target.id);
+        store.insert_engine(&engine).unwrap();
+        let mut database = database(&engine.id, "project");
+        store.insert_database(&database).unwrap();
+        database.project_name = "renamed".into();
+        database.credential_ref = "new-db-credential".into();
+        store.update_database(&database).unwrap();
+        let mut bucket = ManagedBucket {
+            id: new_id(),
+            engine_instance_id: engine.id.clone(),
+            project_name: "old".into(),
+            bucket_name: "assets".into(),
+            access_key: "access".into(),
+            credential_ref: "old-bucket-credential".into(),
+            preferred_local_tunnel_port: None,
+            created_at: now(),
+            last_connection_test_at: None,
+            last_backup_at: None,
+        };
+        store.insert_bucket(&bucket).unwrap();
+        bucket.project_name = "renamed-bucket".into();
+        bucket.credential_ref = "new-bucket-credential".into();
+        store.update_bucket(&bucket).unwrap();
+        let timestamp = now();
+        store
+            .update_database_backup_time(&database.id, &timestamp)
+            .unwrap();
+        store
+            .update_bucket_backup_time(&bucket.id, &timestamp)
+            .unwrap();
+        let stored_database = store.find_database(&database.id).unwrap().unwrap();
+        let stored_bucket = store.find_bucket(&bucket.id).unwrap().unwrap();
+        assert_eq!(stored_database.project_name, database.project_name);
+        assert_eq!(stored_database.credential_ref, database.credential_ref);
+        assert_eq!(stored_database.last_backup_at, Some(timestamp));
+        assert_eq!(stored_bucket.project_name, bucket.project_name);
+        assert_eq!(stored_bucket.credential_ref, bucket.credential_ref);
+        assert_eq!(stored_bucket.last_backup_at, Some(timestamp));
+        assert!(matches!(
+            store.update_database_backup_time("missing", &timestamp),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            store.update_bucket_backup_time("missing", &timestamp),
+            Err(Error::NotFound(_))
+        ));
     }
 }

@@ -282,12 +282,16 @@ impl Executor {
         if let Some(extra) = stdin {
             input.extend_from_slice(extra);
         }
-        {
-            let mut sink = child.stdin.take().expect("stdin piped");
+        let mut sink = child.stdin.take().expect("stdin piped");
+        let write = async move {
             sink.write_all(&input).await?;
-            sink.shutdown().await?;
+            sink.shutdown().await
+        };
+        let (out, written) = tokio::join!(child.wait_with_output(), write);
+        let out = out?;
+        if out.status.success() {
+            written?;
         }
-        let out = child.wait_with_output().await?;
         Ok(Output {
             code: out.status.code().unwrap_or(-1),
             stdout: out.stdout,
@@ -318,12 +322,8 @@ impl Executor {
         }
 
         let mut stdout = child.stdout.take().expect("stdout piped");
-        let mut stderr_handle = child.stderr.take().expect("stderr piped");
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stderr_handle.read_to_end(&mut buf).await;
-            buf
-        });
+        let stderr_handle = child.stderr.take().expect("stderr piped");
+        let stderr_task = tokio::spawn(capture_stream(stderr_handle));
 
         let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0u64;
@@ -349,7 +349,13 @@ impl Executor {
         reporter.bytes(total);
 
         let status = child.wait().await?;
-        let stderr = stderr_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.map_err(|e| {
+            Error::failed(
+                "명령 출력을 읽지 못했습니다",
+                e.to_string(),
+                "다시 시도하세요.",
+            )
+        })??;
         Ok((
             Output {
                 code: status.code().unwrap_or(-1),
@@ -374,6 +380,10 @@ impl Executor {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| self.spawn_error(argv, e))?;
+        // Drain both pipes while feeding stdin. Otherwise psql can fill stdout
+        // and wait for us while we are waiting for it to read the next chunk.
+        let stdout_task = tokio::spawn(capture_stream(child.stdout.take().expect("stdout piped")));
+        let stderr_task = tokio::spawn(capture_stream(child.stderr.take().expect("stderr piped")));
 
         let mut sink = child.stdin.take().expect("stdin piped");
         sink.write_all(&self.stdin_payload(secrets)).await?;
@@ -381,6 +391,7 @@ impl Executor {
         let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0u64;
         let mut last_report = 0u64;
+        let mut broken_pipe = None;
         loop {
             if cancel.is_cancelled() {
                 drop(sink);
@@ -392,23 +403,54 @@ impl Executor {
             if n == 0 {
                 break;
             }
-            sink.write_all(&buf[..n]).await?;
+            if let Err(e) = sink.write_all(&buf[..n]).await {
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    broken_pipe = Some(e);
+                    break;
+                }
+                return Err(e.into());
+            }
             total += n as u64;
             if total - last_report >= 1024 * 1024 {
                 last_report = total;
                 reporter.bytes(total);
             }
         }
-        sink.shutdown().await?;
+        if let Err(e) = sink.shutdown().await {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                broken_pipe = Some(e);
+            } else {
+                return Err(e.into());
+            }
+        }
         drop(sink);
         reporter.bytes(total);
 
-        let out = child.wait_with_output().await?;
+        let status = child.wait().await?;
+        let stdout = stdout_task.await.map_err(|e| {
+            Error::failed(
+                "명령 출력을 읽지 못했습니다",
+                e.to_string(),
+                "다시 시도하세요.",
+            )
+        })??;
+        let stderr = stderr_task.await.map_err(|e| {
+            Error::failed(
+                "명령 출력을 읽지 못했습니다",
+                e.to_string(),
+                "다시 시도하세요.",
+            )
+        })??;
+        if status.success() {
+            if let Some(e) = broken_pipe {
+                return Err(e.into());
+            }
+        }
         Ok((
             Output {
-                code: out.status.code().unwrap_or(-1),
-                stdout: out.stdout,
-                stderr: out.stderr,
+                code: status.code().unwrap_or(-1),
+                stdout,
+                stderr,
             },
             total,
         ))
@@ -452,6 +494,21 @@ impl Executor {
             )
             .with_command(self.describe(argv)),
         )
+    }
+}
+
+/// Drain output completely while retaining a bounded diagnostic prefix.
+async fn capture_stream<R: AsyncRead + Unpin>(mut stream: R) -> std::io::Result<Vec<u8>> {
+    const MAX_CAPTURE: usize = 64 * 1024;
+    let mut output = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(output);
+        }
+        let keep = n.min(MAX_CAPTURE.saturating_sub(output.len()));
+        output.extend_from_slice(&chunk[..keep]);
     }
 }
 
@@ -683,6 +740,61 @@ mod tests {
         assert!(out.ok());
         assert_eq!(total, 16);
         assert_eq!(out.stdout_str(), "streamed payload");
+    }
+
+    #[tokio::test]
+    async fn stream_in_drains_both_output_pipes_before_writing_finishes() {
+        let mut src = std::io::Cursor::new(vec![b'x'; 1024 * 1024]);
+        let argv = vec![
+            "sh".into(),
+            "-c".into(),
+            "dd if=/dev/zero bs=65536 count=2 2>/dev/null; \
+             dd if=/dev/zero bs=65536 count=2 >&2 2>/dev/null; \
+             cat >/dev/null"
+                .into(),
+        ];
+        let (out, total) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Executor::local().stream_in(
+                &argv,
+                &SecretEnv::new(),
+                &mut src,
+                &Cancel::new(),
+                &Reporter::silent(),
+            ),
+        )
+        .await
+        .expect("stream deadlocked")
+        .unwrap();
+        assert!(out.ok());
+        assert_eq!(total, 1024 * 1024);
+        assert_eq!(out.stdout.len(), 64 * 1024);
+        assert_eq!(out.stderr.len(), 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn stream_in_reports_child_error_after_early_pipe_close() {
+        let mut src = std::io::Cursor::new(vec![b'x'; 1024 * 1024]);
+        let argv = vec![
+            "sh".into(),
+            "-c".into(),
+            "printf 'invalid dump' >&2; exit 7".into(),
+        ];
+        let (out, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Executor::local().stream_in(
+                &argv,
+                &SecretEnv::new(),
+                &mut src,
+                &Cancel::new(),
+                &Reporter::silent(),
+            ),
+        )
+        .await
+        .expect("stream deadlocked")
+        .unwrap();
+        assert_eq!(out.code, 7);
+        assert_eq!(out.stderr_str(), "invalid dump");
     }
 
     #[tokio::test]

@@ -209,21 +209,6 @@ pub async fn mc(
     docker::exec(x, &e.container_name, None, &argv, &secrets, None).await
 }
 
-/// Same as [`mc`], with `stdin` handed to the command. Used for
-/// `mc admin policy create … /dev/stdin`, which is how a policy document
-/// reaches `mc` without ever being written to a file.
-async fn mc_stdin(
-    x: &Executor,
-    e: &EngineInstance,
-    admin_password: &str,
-    args: &[String],
-    stdin: &[u8],
-) -> Result<Output> {
-    let secrets = engine::minio_admin_env(e, admin_password)?;
-    let argv = mc_argv(args);
-    docker::exec(x, &e.container_name, None, &argv, &secrets, Some(stdin)).await
-}
-
 /// [`mc`] plus the three-part diagnostic every failure owes the user.
 async fn mc_checked(
     x: &Executor,
@@ -321,6 +306,27 @@ fn failure(
     what: &str,
     next: &str,
 ) -> Error {
+    failure_with_secrets(x, e, secrets, argv, out, what, next, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn failure_with_secrets(
+    x: &Executor,
+    e: &EngineInstance,
+    secrets: &SecretEnv,
+    argv: &[String],
+    out: &Output,
+    what: &str,
+    next: &str,
+    sensitive_values: &[&str],
+) -> Error {
+    let mut output = scrub(&out.message());
+    for &value in sensitive_values.iter().filter(|value| !value.is_empty()) {
+        output = output.replace(value, "****");
+        if let Ok(quoted) = serde_json::to_string(value) {
+            output = output.replace(&quoted[1..quoted.len() - 1], "****");
+        }
+    }
     let names = secrets.names();
     let full = docker::exec_argv(x.docker_bin(), &e.container_name, None, &names, argv);
     Error::diagnostic(
@@ -330,7 +336,7 @@ fn failure(
             next.to_string(),
         )
         .with_command(x.describe(&full))
-        .with_output(scrub(&out.message())),
+        .with_output(output),
     )
 }
 
@@ -535,6 +541,48 @@ pub async fn user_exists(
         .iter()
         .any(|k| k == access_key))
 }
+/// Keys created by this application are service accounts of the engine's
+/// administrator. Ordinary user listings do not include service accounts.
+async fn service_account_exists(
+    x: &Executor,
+    e: &EngineInstance,
+    admin_password: &str,
+    access_key: &str,
+) -> Result<bool> {
+    let args = vec![
+        "--json".to_string(),
+        "admin".into(),
+        "user".into(),
+        "svcacct".into(),
+        "list".into(),
+        MINIO_ALIAS.to_string(),
+        e.admin_user.clone(),
+    ];
+    let out = mc_checked(
+        x,
+        e,
+        admin_password,
+        &args,
+        "액세스 키 목록을 읽지 못했습니다",
+        "엔진이 실행 중인지 확인한 뒤 다시 시도하세요.",
+    )
+    .await?;
+    Ok(parse_user_keys(&out.stdout_str())
+        .iter()
+        .any(|key| key == access_key))
+}
+
+pub(crate) async fn access_key_exists(
+    x: &Executor,
+    e: &EngineInstance,
+    admin_password: &str,
+    access_key: &str,
+) -> Result<bool> {
+    if user_exists(x, e, admin_password, access_key).await? {
+        return Ok(true);
+    }
+    service_account_exists(x, e, admin_password, access_key).await
+}
 
 async fn policy_exists(
     x: &Executor,
@@ -628,24 +676,40 @@ pub async fn remove_bucket(
     .await?;
     Ok(())
 }
+/// Rollback must never destroy objects written by another operation.
+pub(crate) async fn remove_empty_bucket(
+    x: &Executor,
+    e: &EngineInstance,
+    admin_password: &str,
+    bucket: &str,
+) -> Result<()> {
+    let args = vec!["--json".to_string(), "rb".into(), target_path(bucket, None)];
+    mc_checked(
+        x,
+        e,
+        admin_password,
+        &args,
+        &format!("빈 버킷 `{bucket}` 정리에 실패했습니다"),
+        "버킷의 객체를 확인한 뒤 필요한 경우 직접 정리하세요.",
+    )
+    .await?;
+    Ok(())
+}
 
-/// `mc admin user add` + `mc admin policy attach`, with both keys read from
-/// stdin. Pure so the script can be asserted to carry no credential.
-fn create_user_script(policy: &str) -> String {
+/// A service account is created atomically with a bucket-scoped embedded
+/// policy. Unlike `admin user add` and `admin policy create`, it refuses an
+/// existing key instead of silently replacing somebody else's credentials.
+fn create_user_script() -> String {
     format!(
-        "mc --json admin user add {alias} \"$AK\" \"$SK\" && \
-         mc --json admin policy attach {alias} {policy} --user \"$AK\"",
+        "printf '%s' \"$POLICY\" | mc --json admin user svcacct add \
+         --access-key \"$AK\" --secret-key \"$SK\" --policy /dev/stdin \
+         {alias} \"$PARENT\"",
         alias = util::shell_quote(MINIO_ALIAS),
-        policy = util::shell_quote(policy),
     )
 }
 
-/// The project's user, its bucket-scoped policy, and the attachment between
-/// them (the object-storage counterpart of DB-002).
-///
-/// The policy document goes to `mc` on stdin as `/dev/stdin`, and the two keys
-/// go on stdin behind a `read` preamble, so neither a policy nor a credential
-/// is ever visible in `ps(1)`.
+/// Create one restricted service account without creating a shared named
+/// policy. Values are supplied on stdin, not in the outer command line.
 pub async fn create_scoped_user(
     x: &Executor,
     e: &EngineInstance,
@@ -656,60 +720,36 @@ pub async fn create_scoped_user(
 ) -> Result<()> {
     validate_bucket_name(bucket)?;
     validate_access_key(access_key)?;
-    let policy = policy_name(bucket);
-
-    let args = vec![
-        "--json".to_string(),
-        "admin".into(),
-        "policy".into(),
-        "create".into(),
-        MINIO_ALIAS.to_string(),
-        policy.clone(),
-        "/dev/stdin".into(),
-    ];
-    let document = bucket_policy(bucket);
-    let out = mc_stdin(x, e, admin_password, &args, document.as_bytes()).await?;
-    if !out.ok() {
-        let secrets = engine::minio_admin_env(e, admin_password)?;
-        return Err(failure(
-            x,
-            e,
-            &secrets,
-            &mc_argv(&args),
-            &out,
-            &format!("`{bucket}` 전용 정책 생성에 실패했습니다"),
-            "같은 이름의 정책이 이미 있는지 확인한 뒤 다시 시도하세요.",
-        ));
-    }
-
-    let script = create_user_script(&policy);
+    let document = bucket_policy(bucket).replace('\n', "");
+    let script = create_user_script();
+    let variables = ["AK", "SK", "POLICY", "PARENT"];
     let out = mc_with_stdin_values(
         x,
         e,
         admin_password,
-        &["AK", "SK"],
-        &[access_key, secret_key],
+        &variables,
+        &[access_key, secret_key, &document, &e.admin_user],
         &script,
     )
     .await?;
     if !out.ok() {
         let secrets = engine::minio_admin_env(e, admin_password)?;
-        return Err(failure(
+        return Err(failure_with_secrets(
             x,
             e,
             &secrets,
-            &stdin_values_argv(&["AK", "SK"], &script),
+            &stdin_values_argv(&variables, &script),
             &out,
-            format!("액세스 키 `{access_key}` 생성에 실패했습니다").as_str(),
+            &format!("액세스 키 `{access_key}` 생성에 실패했습니다"),
             "키가 이미 존재하는지 확인한 뒤 다른 액세스 키로 다시 시도하세요.",
+            &[secret_key],
         ));
     }
     Ok(())
 }
 
-/// Rotation (DB-009 analogue). `mc admin user add` on an existing access key
-/// replaces its secret and leaves the policy attachment alone, which is why
-/// there is no separate "set secret" command to call.
+/// Rotate both pre-existing ordinary users and newly created service accounts.
+/// `user add` is an upsert, so it is used only for an existing legacy user.
 pub async fn set_user_secret(
     x: &Executor,
     e: &EngineInstance,
@@ -718,10 +758,17 @@ pub async fn set_user_secret(
     secret_key: &str,
 ) -> Result<()> {
     validate_access_key(access_key)?;
-    let script = format!(
-        "mc --json admin user add {alias} \"$AK\" \"$SK\"",
-        alias = util::shell_quote(MINIO_ALIAS)
-    );
+    let script = if user_exists(x, e, admin_password, access_key).await? {
+        format!(
+            "mc --json admin user add {alias} \"$AK\" \"$SK\"",
+            alias = util::shell_quote(MINIO_ALIAS)
+        )
+    } else {
+        format!(
+            "mc --json admin user svcacct edit --secret-key \"$SK\" {alias} \"$AK\"",
+            alias = util::shell_quote(MINIO_ALIAS)
+        )
+    };
     let out = mc_with_stdin_values(
         x,
         e,
@@ -733,7 +780,7 @@ pub async fn set_user_secret(
     .await?;
     if !out.ok() {
         let secrets = engine::minio_admin_env(e, admin_password)?;
-        return Err(failure(
+        return Err(failure_with_secrets(
             x,
             e,
             &secrets,
@@ -741,14 +788,15 @@ pub async fn set_user_secret(
             &out,
             format!("액세스 키 `{access_key}`의 시크릿 교체에 실패했습니다").as_str(),
             "엔진이 실행 중인지 확인한 뒤 다시 시도하세요.",
+            &[secret_key],
         ));
     }
     Ok(())
 }
 
-/// Removes the project's user and its policy. Absence is success: this is the
-/// rollback path for a half-finished creation, so it must not fail merely
-/// because the attempt never got that far.
+/// Remove an existing ordinary user and its named policy, or a service account
+/// and its embedded policy. The legacy branch keeps registered resources from
+/// earlier releases manageable.
 pub async fn remove_scoped_user(
     x: &Executor,
     e: &EngineInstance,
@@ -775,27 +823,62 @@ pub async fn remove_scoped_user(
                 "엔진이 실행 중인지 확인한 뒤 다시 시도하세요.",
             ));
         }
+        let policy = policy_name(bucket);
+        if policy_exists(x, e, admin_password, &policy).await? {
+            let args = vec![
+                "--json".to_string(),
+                "admin".into(),
+                "policy".into(),
+                "rm".into(),
+                MINIO_ALIAS.to_string(),
+                policy.clone(),
+            ];
+            mc_checked(
+                x,
+                e,
+                admin_password,
+                &args,
+                &format!("정책 `{policy}` 삭제에 실패했습니다"),
+                "엔진이 실행 중인지 확인한 뒤 다시 시도하세요.",
+            )
+            .await?;
+        }
+    } else if service_account_exists(x, e, admin_password, access_key).await? {
+        remove_created_service_account(x, e, admin_password, access_key).await?;
+    } else if policy_exists(x, e, admin_password, &policy_name(bucket)).await? {
+        return Err(Error::Refused(format!(
+            "액세스 키 `{access_key}`가 없어 정책 `{}`의 소유자를 확인할 수 없습니다. \
+             정책을 확인하고 필요한 경우 직접 정리하세요.",
+            policy_name(bucket)
+        )));
     }
 
-    let policy = policy_name(bucket);
-    if policy_exists(x, e, admin_password, &policy).await? {
-        let args = vec![
-            "--json".to_string(),
-            "admin".into(),
-            "policy".into(),
-            "rm".into(),
-            MINIO_ALIAS.to_string(),
-            policy.clone(),
-        ];
-        mc_checked(
+    Ok(())
+}
+
+/// Remove a service account only after this attempt has observed its creation.
+pub(crate) async fn remove_created_service_account(
+    x: &Executor,
+    e: &EngineInstance,
+    admin_password: &str,
+    access_key: &str,
+) -> Result<()> {
+    let script = format!(
+        "mc --json admin user svcacct rm {alias} \"$AK\"",
+        alias = util::shell_quote(MINIO_ALIAS)
+    );
+    let out = mc_with_stdin_values(x, e, admin_password, &["AK"], &[access_key], &script).await?;
+    if !out.ok() {
+        let secrets = engine::minio_admin_env(e, admin_password)?;
+        return Err(failure(
             x,
             e,
-            admin_password,
-            &args,
-            &format!("정책 `{policy}` 삭제에 실패했습니다"),
+            &secrets,
+            &stdin_values_argv(&["AK"], &script),
+            &out,
+            &format!("액세스 키 `{access_key}` 삭제에 실패했습니다"),
             "엔진이 실행 중인지 확인한 뒤 다시 시도하세요.",
-        )
-        .await?;
+        ));
     }
     Ok(())
 }
@@ -842,7 +925,7 @@ pub async fn verify_access(
     let argv = verify_argv(bucket);
     let out = docker::exec(x, &e.container_name, None, &argv, &secrets, None).await?;
     if !out.ok() {
-        return Err(failure(
+        return Err(failure_with_secrets(
             x,
             e,
             &secrets,
@@ -851,6 +934,7 @@ pub async fn verify_access(
             format!("액세스 키 `{access_key}`(으)로 버킷 `{bucket}`에 접근하지 못했습니다")
                 .as_str(),
             "키와 정책이 올바른지 확인한 뒤 `linf bucket test`로 다시 시도하세요.",
+            &[secret_key],
         ));
     }
     Ok(())
@@ -873,16 +957,13 @@ pub struct ObjectEntry {
 
 /// Parse `mc ls --recursive --json` output.
 ///
-/// `key` is relative to the listed bucket, which is exactly what
-/// [`cat_argv`] and [`pipe_argv`] want. Folder entries carry `type: "folder"`
-/// and a trailing slash; they are prefixes, not objects, and are skipped —
-/// restoring one would create a stray empty object.
+/// `key` is relative to the listed bucket. Recursive listings can report an
+/// actual object ending in `/` as a folder, so retain it: backup preflight
+/// must reject an object it cannot restore instead of silently omitting it.
 pub fn parse_ls_json(text: &str) -> Vec<ObjectEntry> {
     success_lines(text)
-        .filter(|v| v.get("type").and_then(|t| t.as_str()) != Some("folder"))
         .filter_map(|v| {
-            let key = json_string(v.get("key"))?;
-            let key = key.trim_start_matches('/').to_string();
+            let key = v.get("key")?.as_str()?.to_string();
             if key.is_empty() {
                 return None;
             }
@@ -1200,27 +1281,18 @@ mod tests {
     }
 
     #[test]
-    fn no_argv_ever_carries_a_credential() {
+    fn no_outer_argv_carries_a_credential() {
         let e = engine_row();
         let secret = "S3cr3t-Key-Value";
         let access = "AKIALETSBIDDEV000001";
-        let script = create_user_script(&policy_name("letsbid-dev"));
-        let mut argvs: Vec<Vec<String>> = vec![
+        let script = create_user_script();
+        let argvs: Vec<Vec<String>> = vec![
             cat_argv("docker", &e, "letsbid-dev", "a.png"),
             pipe_argv("docker", &e, "letsbid-dev", "a.png", Some("image/png")),
             verify_argv("letsbid-dev"),
-            stdin_values_argv(&["AK", "SK"], &script),
+            stdin_values_argv(&["AK", "SK", "POLICY", "PARENT"], &script),
             stdin_values_argv(&["AK"], "mc --json admin user remove linf \"$AK\""),
         ];
-        argvs.push(mc_argv(&[
-            "--json".to_string(),
-            "admin".into(),
-            "policy".into(),
-            "create".into(),
-            MINIO_ALIAS.to_string(),
-            policy_name("letsbid-dev"),
-            "/dev/stdin".into(),
-        ]));
         for argv in &argvs {
             let joined = argv.join(" ");
             assert!(!joined.contains(secret), "시크릿이 argv에 노출됨: {joined}");
@@ -1254,13 +1326,239 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scoped_accounts_conflict_without_overwriting_and_legacy_users_remain_manageable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let docker = dir.path().join("docker");
+        let mc = dir.path().join("mc");
+        let state = util::shell_quote(&dir.path().display().to_string());
+        std::fs::write(
+            &docker,
+            format!(
+                "#!/bin/sh\nPATH={state}:$PATH; export PATH\n\
+                 while [ \"$#\" -gt 0 ]; do\n\
+                   case \"$1\" in mc|sh) exec \"$@\";; esac\n\
+                   shift\n\
+                 done\nexit 1\n"
+            ),
+        )
+        .unwrap();
+        let script = format!("#!/bin/sh\nstate={state}\n")
+            + r#"
+if [ "$1 $2" = "--json ls" ]; then
+  bucket="${3#linfproj/}"
+  case "$MC_HOST_linfproj" in
+    http://SHAREDKEY:*)
+      secret="$(cat "$state/service-SHAREDKEY/secret")" || exit 1
+      [ "$MC_HOST_linfproj" = "http://SHAREDKEY:$secret@127.0.0.1:9000" ] || exit 1
+      grep -F "arn:aws:s3:::$bucket" "$state/service-SHAREDKEY/policy" >/dev/null || exit 1 ;;
+    http://LEGACYKEY:*)
+      secret="$(cat "$state/legacy")" || exit 1
+      [ "$MC_HOST_linfproj" = "http://LEGACYKEY:$secret@127.0.0.1:9000" ] || exit 1
+      [ "$bucket" = "legacy-dev" ] || exit 1 ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+case "$1 $2 $3 $4 $5" in
+  "--json admin user list linf")
+    if [ -f "$state/legacy" ]; then
+      printf '%s\n' '{"status":"success","accessKey":"LEGACYKEY"}'
+    fi ;;
+  "--json admin user svcacct list")
+    if [ -d "$state/service-SHAREDKEY" ]; then
+      printf '%s\n' '{"status":"success","accessKey":"SHAREDKEY"}'
+    fi ;;
+  "--json admin user svcacct add")
+    if mkdir "$state/service-$7" 2>/dev/null; then
+      cat > "$state/service-$7/policy"
+      printf '%s' "$9" > "$state/service-$7/secret"
+    else
+      cat >/dev/null
+      printf 'key conflict: %s\n' "$9" >&2
+      exit 1
+    fi ;;
+  "--json admin user svcacct edit")
+    [ -d "$state/service-$9" ] || exit 1
+    printf '%s' "$7" > "$state/service-$9/secret" ;;
+  "--json admin user svcacct rm")
+    [ -d "$state/service-$7" ] || exit 1
+    rm -r "$state/service-$7" ;;
+  "--json admin user add linf")
+    [ -f "$state/legacy" ] || exit 1
+    printf '%s' "$7" > "$state/legacy" ;;
+  "--json admin user remove linf")
+    rm "$state/legacy" ;;
+  "--json admin policy list linf")
+    if [ -f "$state/legacy-policy" ]; then
+      printf '%s\n' '{"status":"success","policy":"linf-legacy-dev"}'
+    fi ;;
+  "--json admin policy rm linf")
+    rm "$state/legacy-policy" ;;
+  *) exit 1 ;;
+esac
+"#;
+        std::fs::write(&mc, script).unwrap();
+        for program in [&docker, &mc] {
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let x = Executor::Local {
+            docker: docker.display().to_string(),
+        };
+        let engine = engine_row();
+        let (first, second) = tokio::join!(
+            create_scoped_user(
+                &x,
+                &engine,
+                "admin-secret",
+                "alpha-dev",
+                "SHAREDKEY",
+                "first-secret"
+            ),
+            create_scoped_user(
+                &x,
+                &engine,
+                "admin-secret",
+                "beta-dev",
+                "SHAREDKEY",
+                "second-secret"
+            ),
+        );
+        assert_ne!(first.is_ok(), second.is_ok());
+        let (winner, expected_secret, loser_secret) = if first.is_ok() {
+            ("alpha-dev", "first-secret", "second-secret")
+        } else {
+            ("beta-dev", "second-secret", "first-secret")
+        };
+        let failure = if let Err(err) = first {
+            err
+        } else {
+            second.unwrap_err()
+        };
+        let diagnostic = failure.as_diagnostic();
+        assert!(!diagnostic.output.unwrap_or_default().contains(loser_secret));
+        let service = dir.path().join("service-SHAREDKEY");
+        assert_eq!(
+            std::fs::read_to_string(service.join("secret")).unwrap(),
+            expected_secret
+        );
+        let policy = std::fs::read_to_string(service.join("policy")).unwrap();
+        assert_eq!(
+            policy_resources(&policy),
+            vec![
+                format!("arn:aws:s3:::{winner}"),
+                format!("arn:aws:s3:::{winner}/*")
+            ]
+        );
+        assert!(access_key_exists(&x, &engine, "admin-secret", "SHAREDKEY")
+            .await
+            .unwrap());
+        verify_access(&x, &engine, winner, "SHAREDKEY", expected_secret)
+            .await
+            .unwrap();
+        let other_bucket = if winner == "alpha-dev" {
+            "beta-dev"
+        } else {
+            "alpha-dev"
+        };
+        assert!(
+            verify_access(&x, &engine, other_bucket, "SHAREDKEY", expected_secret)
+                .await
+                .is_err()
+        );
+        set_user_secret(
+            &x,
+            &engine,
+            "admin-secret",
+            "SHAREDKEY",
+            "replacement-secret",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(service.join("secret")).unwrap(),
+            "replacement-secret"
+        );
+        verify_access(&x, &engine, winner, "SHAREDKEY", "replacement-secret")
+            .await
+            .unwrap();
+        assert!(
+            verify_access(&x, &engine, winner, "SHAREDKEY", expected_secret)
+                .await
+                .is_err()
+        );
+
+        std::fs::write(dir.path().join("legacy"), b"legacy-secret").unwrap();
+        std::fs::write(dir.path().join("legacy-policy"), b"legacy policy").unwrap();
+        assert!(access_key_exists(&x, &engine, "admin-secret", "LEGACYKEY")
+            .await
+            .unwrap());
+        set_user_secret(
+            &x,
+            &engine,
+            "admin-secret",
+            "LEGACYKEY",
+            "new-legacy-secret",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("legacy")).unwrap(),
+            "new-legacy-secret"
+        );
+        verify_access(&x, &engine, "legacy-dev", "LEGACYKEY", "new-legacy-secret")
+            .await
+            .unwrap();
+        remove_scoped_user(&x, &engine, "admin-secret", winner, "SHAREDKEY")
+            .await
+            .unwrap();
+        assert!(!service.exists());
+        assert!(dir.path().join("legacy-policy").exists());
+        remove_scoped_user(&x, &engine, "admin-secret", "legacy-dev", "LEGACYKEY")
+            .await
+            .unwrap();
+        assert!(!dir.path().join("legacy").exists());
+        assert!(!dir.path().join("legacy-policy").exists());
+        std::fs::write(dir.path().join("legacy-policy"), b"unknown owner").unwrap();
+        assert!(matches!(
+            remove_scoped_user(&x, &engine, "admin-secret", "legacy-dev", "LEGACYKEY").await,
+            Err(Error::Refused(_))
+        ));
+        assert_eq!(
+            std::fs::read(dir.path().join("legacy-policy")).unwrap(),
+            b"unknown owner"
+        );
+    }
+
     #[test]
-    fn the_create_script_attaches_the_scoped_policy_to_the_new_user() {
-        let script = create_user_script(&policy_name("letsbid-dev"));
-        assert!(script.contains("admin user add"), "{script}");
-        assert!(script.contains("admin policy attach"), "{script}");
-        assert!(script.contains("linf-letsbid-dev"), "{script}");
-        assert!(script.contains("--user \"$AK\""), "{script}");
+    fn credential_failures_redact_plain_and_json_escaped_secrets() {
+        let secret = "quote\"and\\backslash";
+        let encoded = serde_json::to_string(secret).unwrap();
+        let out = Output {
+            code: 1,
+            stdout: format!("{{\"message\":\"{}\"}}", &encoded[1..encoded.len() - 1]).into_bytes(),
+            stderr: format!("credential rejected: {secret}").into_bytes(),
+        };
+        let x = Executor::local();
+        let engine = engine_row();
+        let error = failure_with_secrets(
+            &x,
+            &engine,
+            &SecretEnv::new(),
+            &["mc".to_string()],
+            &out,
+            "failure",
+            "retry",
+            &[secret],
+        );
+        let diagnostic = error.as_diagnostic();
+        let output = diagnostic.output.unwrap();
+        assert!(!output.contains(secret));
+        assert!(!output.contains(&encoded[1..encoded.len() - 1]));
+        assert!(output.contains("****"));
     }
 
     #[test]
@@ -1298,7 +1596,7 @@ mod tests {
     /// `minio/minio:latest` (RELEASE.2025-08-13), so a change in `mc` shows up
     /// here rather than in production.
     #[test]
-    fn parses_recursive_ls_output_and_skips_directories() {
+    fn parses_recursive_ls_output_including_folder_markers() {
         let text = r#"
 {"status":"success","type":"folder","lastModified":"2026-09-01T13:23:15.586580844Z","size":0,"key":"uploads/","etag":"","url":"http://127.0.0.1:9000/letsbid-dev/","versionOrdinal":1}
 {"status":"success","type":"file","lastModified":"2026-09-01T13:23:15.367Z","size":11,"key":"uploads/a.txt","etag":"241d8a27c836427bd7f04461b60e7359-1","url":"http://127.0.0.1:9000/letsbid-dev/","versionOrdinal":1,"storageClass":"STANDARD"}
@@ -1307,9 +1605,10 @@ not json at all
 {"status":"error","error":{"message":"Unable to list folder.","cause":{"message":"Access Denied."},"type":"error"}}
 "#;
         let objects = parse_ls_json(text);
-        assert_eq!(objects.len(), 2, "{objects:?}");
+        assert_eq!(objects.len(), 3, "{objects:?}");
+        assert_eq!(objects[0].key, "uploads/");
         assert_eq!(
-            objects[0],
+            objects[1],
             ObjectEntry {
                 key: "uploads/a.txt".into(),
                 size: 11,
@@ -1320,7 +1619,7 @@ not json at all
             }
         );
         assert_eq!(
-            objects[1],
+            objects[2],
             ObjectEntry {
                 key: "empty.bin".into(),
                 size: 0,
@@ -1328,6 +1627,38 @@ not json at all
                 content_type: Some("application/octet-stream".into()),
             }
         );
+    }
+
+    #[test]
+    fn recursive_listing_preserves_object_keys_exactly() {
+        let text = concat!(
+            "{\"status\":\"success\",\"type\":\"file\",\"key\":\"  leading and trailing  \",\"size\":1}\n",
+            "{\"status\":\"success\",\"type\":\"file\",\"key\":\"  \",\"size\":2}\n",
+            "{\"status\":\"success\",\"type\":\"file\",\"key\":\"/start/한글 #?%+\\t.txt\",\"size\":3}\n",
+            "{\"status\":\"success\",\"type\":\"file\",\"key\":\"folder/\",\"size\":0}\n",
+        );
+        let objects = parse_ls_json(text);
+        let keys: Vec<_> = objects.iter().map(|object| object.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "  leading and trailing  ",
+                "  ",
+                "/start/한글 #?%+\t.txt",
+                "folder/"
+            ]
+        );
+        for key in keys {
+            let expected = format!("linf/letsbid-dev/{key}");
+            assert_eq!(
+                cat_argv("docker", &engine_row(), "letsbid-dev", key).last(),
+                Some(&expected)
+            );
+            assert_eq!(
+                pipe_argv("docker", &engine_row(), "letsbid-dev", key, None).last(),
+                Some(&expected)
+            );
+        }
     }
 
     #[test]

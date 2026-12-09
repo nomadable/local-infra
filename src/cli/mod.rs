@@ -89,7 +89,7 @@ pub enum Command {
         /// Target 이름 또는 id.
         target: String,
     },
-    /// 등록 정보와 이 앱이 만든 Docker 리소스를 모두 삭제합니다.
+    /// 등록된 엔진과 Target을 삭제합니다.
     Reset,
     /// 현재 설치 경로에 최신 GitHub Release를 설치합니다.
     Update,
@@ -758,26 +758,10 @@ async fn run_doctor(e: Emitter) -> Result<()> {
 async fn run_reset(e: Emitter) -> Result<()> {
     let ctx = context(&e)?;
     ctx.require_write_lock()?;
-    let engines = ctx.store.list_engines()?;
-    let mut preview = crate::core::plan::Plan::new("모든 등록과 관리 컨테이너를 삭제합니다");
-    if engines.is_empty() {
-        preview = preview.step(crate::core::plan::StepKind::Verify, "등록된 엔진 없음");
-    }
-    for engine in &engines {
-        preview = preview.step(
-            crate::core::plan::StepKind::Destroy,
-            format!(
-                "{} 컨테이너와 볼륨 {}",
-                engine.container_name, engine.volume_name
-            ),
-        );
-    }
-    preview = preview
-        .warn("이 앱이 만든 PostgreSQL / MinIO 데이터가 영구 삭제됩니다.")
-        .warn("등록된 Target, DB, 버킷, 터널 기록도 함께 지웁니다.");
-    e.confirm_by_name("reset", &preview)?;
+    let selection = engine::prepare_reset(&ctx)?;
+    e.confirm_by_name("reset", &selection.plan)?;
     let report = reported(e, |reporter, _| async move {
-        engine::reset_all(&ctx, &reporter).await
+        engine::reset_all(&ctx, &selection, &reporter).await
     })
     .await?;
     e.note(format!(
@@ -2311,7 +2295,7 @@ async fn run_backup(cmd: BackupCmd, e: Emitter) -> Result<()> {
             } else {
                 e.confirm_destructive("복원", &preview)?;
             }
-            match resource {
+            let preserved_database = match resource {
                 Resource::Database(view) => {
                     reported(e, |reporter, cancel| async move {
                         backup::restore(&ctx, &file, &view, overwrite, &reporter, &cancel).await
@@ -2322,11 +2306,30 @@ async fn run_backup(cmd: BackupCmd, e: Emitter) -> Result<()> {
                     reported(e, |reporter, cancel| async move {
                         bucket::restore(&ctx, &file, &view, overwrite, &reporter, &cancel).await
                     })
-                    .await?
+                    .await?;
+                    None
                 }
-            }
-            e.note("복원을 마쳤습니다.");
-            Ok(())
+            };
+            let recovery_sql = preserved_database.as_deref().map(|database| {
+                format!(
+                    "ALTER DATABASE {} WITH ALLOW_CONNECTIONS true;",
+                    crate::core::pg::quote_ident(database)
+                )
+            });
+            e.data(
+                &serde_json::json!({
+                    "ok": true,
+                    "preserved_database": &preserved_database,
+                    "recovery_sql": &recovery_sql,
+                }),
+                || {
+                    println!("복원을 마쳤습니다.");
+                    if let (Some(database), Some(sql)) = (&preserved_database, &recovery_sql) {
+                        println!("기존 DB는 `{database}`(으)로 보존되어 있으며 연결이 차단되어 있습니다.");
+                        println!("관리자 연결에서 `{sql}` 실행 후 기존 계정으로 해당 DB에 접속해 복구하세요.");
+                    }
+                },
+            )
         }
         BackupCmd::Verify { id } => {
             let record = ctx

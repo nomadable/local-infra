@@ -13,7 +13,6 @@
 //! bytes, streamed one object at a time through `mc cat` and `mc pipe`.
 
 use crate::core::activity::Activity;
-use crate::core::config::harden_file;
 use crate::core::ctx::Ctx;
 use crate::core::docker;
 use crate::core::engine::{self, EngineSpec};
@@ -164,8 +163,7 @@ fn create_steps(s: &CreateSpec, remote: bool) -> Vec<PlanStep> {
             format!("버킷 {} 및 액세스 키 {} 생성", s.bucket_name, key),
         )
         .with_detail(format!(
-            "정책 {} · 이 버킷에만 접근 허용 · 리전 {}",
-            minio::policy_name(&s.bucket_name),
+            "이 버킷에만 접근 허용 · 전용 정책 · 리전 {}",
             s.region
         )),
         PlanStep::new(StepKind::Verify, "접속 테스트")
@@ -282,121 +280,80 @@ async fn create_inner(
     let credential_ref = secrets::bucket_ref(&id);
     ctx.secrets.set(&credential_ref, secret_key)?;
 
-    r.step(1, 4, format!("버킷 {} 생성", s.bucket_name));
-    if let Err(e) = minio::create_bucket(&x, &engine_instance, &admin, &s.bucket_name).await {
+    let mut created = BucketCreation::default();
+    let result = async {
+        r.step(1, 4, format!("버킷 {} 생성", s.bucket_name));
+        minio::create_bucket(&x, &engine_instance, &admin, &s.bucket_name).await?;
+        created.bucket = true;
+        act.step(format!("버킷 {} 생성", s.bucket_name));
+        r.step_done(1);
+        c.check()?;
+
+        r.step(2, 4, "전용 액세스 키 및 정책 생성");
+        minio::create_scoped_user(
+            &x,
+            &engine_instance,
+            &admin,
+            &s.bucket_name,
+            access_key,
+            secret_key,
+        )
+        .await?;
+        created.access_key = true;
+        act.step(format!("액세스 키 {access_key} 및 전용 정책 생성"));
+        r.step_done(2);
+        c.check()?;
+
+        r.step(3, 4, "접속 테스트");
+        minio::verify_access(&x, &engine_instance, &s.bucket_name, access_key, secret_key).await?;
+        act.step("접속 테스트 성공");
+        r.step_done(3);
+
+        r.step(4, 4, "메타데이터 저장");
+        let row = ManagedBucket {
+            id,
+            engine_instance_id: engine_instance.id.clone(),
+            project_name: s.project_name.clone(),
+            bucket_name: s.bucket_name.clone(),
+            access_key: access_key.to_string(),
+            credential_ref: credential_ref.clone(),
+            preferred_local_tunnel_port: s.preferred_local_tunnel_port,
+            created_at: util::now(),
+            last_connection_test_at: Some(util::now()),
+            last_backup_at: None,
+        };
+        ctx.store.insert_bucket(&row)?;
+        r.step_done(4);
+
+        let view = BucketView {
+            bucket: row.clone(),
+            engine: engine_instance.clone(),
+            target: t.clone(),
+            stats: BucketStats::default(),
+            tunnel: None,
+        };
+        Ok(Created {
+            connection: connection_with(ctx, &view, Some(secret_key.to_string()), &s.region),
+            bucket: row,
+            engine: engine_instance.clone(),
+        })
+    }
+    .await;
+    if result.is_err() {
         *rollback = Some(
             undo(
-                ctx,
+                (&ctx.secrets, &credential_ref),
                 &x,
                 &engine_instance,
                 &admin,
                 &s.bucket_name,
                 access_key,
-                &credential_ref,
+                &created,
             )
             .await,
         );
-        return Err(e);
     }
-    act.step(format!("버킷 {} 생성", s.bucket_name));
-    r.step_done(1);
-    c.check()?;
-
-    r.step(2, 4, "전용 액세스 키 및 정책 생성");
-    if let Err(e) = minio::create_scoped_user(
-        &x,
-        &engine_instance,
-        &admin,
-        &s.bucket_name,
-        access_key,
-        secret_key,
-    )
-    .await
-    {
-        *rollback = Some(
-            undo(
-                ctx,
-                &x,
-                &engine_instance,
-                &admin,
-                &s.bucket_name,
-                access_key,
-                &credential_ref,
-            )
-            .await,
-        );
-        return Err(e);
-    }
-    act.step(format!(
-        "액세스 키 {access_key} 및 정책 {} 생성",
-        minio::policy_name(&s.bucket_name)
-    ));
-    r.step_done(2);
-    c.check()?;
-
-    r.step(3, 4, "접속 테스트");
-    if let Err(e) =
-        minio::verify_access(&x, &engine_instance, &s.bucket_name, access_key, secret_key).await
-    {
-        *rollback = Some(
-            undo(
-                ctx,
-                &x,
-                &engine_instance,
-                &admin,
-                &s.bucket_name,
-                access_key,
-                &credential_ref,
-            )
-            .await,
-        );
-        return Err(e);
-    }
-    act.step("접속 테스트 성공");
-    r.step_done(3);
-
-    r.step(4, 4, "메타데이터 저장");
-    let row = ManagedBucket {
-        id,
-        engine_instance_id: engine_instance.id.clone(),
-        project_name: s.project_name.clone(),
-        bucket_name: s.bucket_name.clone(),
-        access_key: access_key.to_string(),
-        credential_ref: credential_ref.clone(),
-        preferred_local_tunnel_port: s.preferred_local_tunnel_port,
-        created_at: util::now(),
-        last_connection_test_at: Some(util::now()),
-        last_backup_at: None,
-    };
-    if let Err(e) = ctx.store.insert_bucket(&row) {
-        *rollback = Some(
-            undo(
-                ctx,
-                &x,
-                &engine_instance,
-                &admin,
-                &s.bucket_name,
-                access_key,
-                &credential_ref,
-            )
-            .await,
-        );
-        return Err(e);
-    }
-    r.step_done(4);
-
-    let view = BucketView {
-        bucket: row.clone(),
-        engine: engine_instance.clone(),
-        target: t.clone(),
-        stats: BucketStats::default(),
-        tunnel: None,
-    };
-    Ok(Created {
-        connection: connection_with(ctx, &view, Some(secret_key.to_string()), &s.region),
-        bucket: row,
-        engine: engine_instance,
-    })
+    result
 }
 
 fn resolve_access_key(given: Option<&str>) -> Result<String> {
@@ -475,7 +432,7 @@ async fn reject_duplicates(
             e.container_name
         )));
     }
-    if minio::user_exists(x, e, admin, access_key).await? {
+    if minio::access_key_exists(x, e, admin, access_key).await? {
         return Err(Error::Conflict(format!(
             "엔진 `{}`에 이미 `{access_key}` 액세스 키가 있습니다. 다른 키를 사용하세요.",
             e.container_name
@@ -484,45 +441,58 @@ async fn reject_duplicates(
     Ok(())
 }
 
-/// Remove whatever the failed attempt managed to create. Best effort by
-/// design: the original error is what the user needs to see, so a failure to
-/// clean up is folded into the returned reason instead of replacing it.
-///
-/// Existence is re-checked rather than tracked, so this is correct however far
-/// the attempt got — and never leaves an orphan bucket, policy or user.
+#[derive(Default)]
+struct BucketCreation {
+    bucket: bool,
+    access_key: bool,
+}
+
+/// Roll back only resources whose creation this attempt actually observed.
+/// In particular, a competing creator's key or bucket is not ours to delete.
 async fn undo(
-    ctx: &Ctx,
+    secret: (&secrets::SecretStore, &str),
     x: &Executor,
     e: &EngineInstance,
     admin: &str,
     bucket: &str,
     access_key: &str,
-    credential_ref: &str,
+    created: &BucketCreation,
 ) -> String {
-    let _ = ctx.secrets.delete(credential_ref);
-    let mut problems: Vec<String> = Vec::new();
-
-    if let Err(err) = minio::remove_scoped_user(x, e, admin, bucket, access_key).await {
+    let mut problems = undo_created_resources(x, e, admin, bucket, access_key, created).await;
+    if let Err(err) = secret.0.delete(secret.1) {
         problems.push(err.as_diagnostic().what);
-    }
-    match minio::bucket_exists(x, e, admin, bucket).await {
-        Ok(true) => {
-            if let Err(err) = minio::remove_bucket(x, e, admin, bucket).await {
-                problems.push(err.as_diagnostic().what);
-            }
-        }
-        Ok(false) => {}
-        Err(err) => problems.push(err.as_diagnostic().what),
     }
 
     if problems.is_empty() {
-        format!("생성 실패로 버킷 `{bucket}`과 액세스 키 `{access_key}`을(를) 정리했습니다")
+        "생성 실패로 이 작업에서 만든 리소스를 정리했습니다".to_string()
     } else {
         format!(
             "생성 실패 후 정리도 실패했습니다: {}. `{bucket}`/`{access_key}`이(가) 남아 있는지 확인하세요",
             problems.join("; ")
         )
     }
+}
+
+async fn undo_created_resources(
+    x: &Executor,
+    e: &EngineInstance,
+    admin: &str,
+    bucket: &str,
+    access_key: &str,
+    created: &BucketCreation,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if created.access_key {
+        if let Err(err) = minio::remove_created_service_account(x, e, admin, access_key).await {
+            problems.push(err.as_diagnostic().what);
+        }
+    }
+    if created.bucket {
+        if let Err(err) = minio::remove_empty_bucket(x, e, admin, bucket).await {
+            problems.push(err.as_diagnostic().what);
+        }
+    }
+    problems
 }
 
 // ---------------------------------------------------------------------------
@@ -733,10 +703,7 @@ fn drop_plan(v: &BucketView, backups: usize) -> Plan {
         .step_detailed(
             StepKind::Destroy,
             format!("액세스 키 {} 삭제", v.bucket.access_key),
-            format!(
-                "정책 {} 도 함께 삭제됩니다.",
-                minio::policy_name(&v.bucket.bucket_name)
-            ),
+            "액세스 키에 연결된 전용 정책도 함께 삭제됩니다.",
         )
         .step(StepKind::Destroy, "저장된 시크릿 키 삭제")
         .step_detailed(
@@ -820,9 +787,8 @@ async fn drop_inner(
     )
     .await?;
     act.step(format!(
-        "액세스 키 {} 및 정책 {} 삭제",
-        v.bucket.access_key,
-        minio::policy_name(&v.bucket.bucket_name)
+        "액세스 키 {} 및 전용 정책 삭제",
+        v.bucket.access_key
     ));
     r.step_done(2);
 
@@ -1025,13 +991,15 @@ pub fn parse_manifest(prefix: &[u8]) -> Result<Manifest> {
             "파일이 전송 중 손상되지 않았는지 확인한 뒤 다시 시도하세요.",
         )
     })?;
-    serde_json::from_str(line.trim()).map_err(|e| {
+    let manifest: Manifest = serde_json::from_str(line.trim()).map_err(|e| {
         Error::failed(
             "백업 파일의 매니페스트를 읽을 수 없습니다",
             format!("JSON 파싱에 실패했습니다: {e}"),
             "파일이 전송 중 손상되지 않았는지 확인한 뒤 다시 시도하세요.",
         )
-    })
+    })?;
+    validate_archive_objects(&manifest.objects)?;
+    Ok(manifest)
 }
 
 fn truncated(what: &str, cause: &str) -> Error {
@@ -1040,6 +1008,39 @@ fn truncated(what: &str, cause: &str) -> Error {
         cause.to_string(),
         "백업 파일을 다시 받은 뒤 복원하세요. 잘린 파일로는 복원하지 않습니다.",
     )
+}
+
+/// `mc` and MinIO may interpret these object names as paths or reject them.
+/// Refuse the whole archive before streaming or restoring any object rather
+/// than silently recording or writing a different key.
+fn validate_archive_objects(objects: &[ObjectEntry]) -> Result<()> {
+    for object in objects {
+        let key = object.key.as_str();
+        let reason = if key.is_empty() {
+            Some("빈 객체 키")
+        } else if key.contains("://") {
+            Some("`://`를 포함한 객체 키")
+        } else if key.starts_with('/') || key.ends_with('/') || key.contains("//") {
+            Some("처음·끝 또는 연속된 `/`를 포함한 객체 키")
+        } else if key
+            .split('/')
+            .any(|component| component == "." || component == "..")
+        {
+            Some("`.` 또는 `..` 경로 구성요소를 포함한 객체 키")
+        } else if key.contains('\\') || key.contains('\0') {
+            Some("역슬래시 또는 NUL 문자를 포함한 객체 키")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(Error::Refused(format!(
+                "객체 키 {key:?}은(는) {reason}입니다. \
+                 MinIO와 mc가 이 키를 정규화하거나 거부할 수 있어 정확한 복구를 보장할 수 없습니다. \
+                 기존 데이터를 보존하고 별도 도구로 백업하거나 복원하세요."
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A truncated archive is refused before a single object is written: half a
@@ -1089,46 +1090,70 @@ fn backup_file_name(bucket: &str, at: DateTime<Utc>) -> String {
     )
 }
 
-/// Never overwrite an existing archive: two backups inside the same second get
-/// a counter rather than one clobbering the other.
-fn unique_path(dir: &Path, file_name: &str) -> Result<PathBuf> {
-    let first = dir.join(file_name);
-    if !first.exists() {
-        return Ok(first);
-    }
-    let (stem, ext) = match file_name.rsplit_once('.') {
-        Some((s, e)) => (s, Some(e)),
-        None => (file_name, None),
-    };
-    for n in 2..1000 {
-        let candidate = match ext {
-            Some(e) => dir.join(format!("{stem}-{n}.{e}")),
-            None => dir.join(format!("{stem}-{n}")),
-        };
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(Error::failed(
-        "백업 파일 이름을 정할 수 없습니다",
-        format!("`{}`에 같은 이름의 파일이 너무 많습니다.", dir.display()),
-        "다른 저장 폴더를 지정하거나 오래된 백업을 정리하세요.",
-    ))
+/// A backup owns its output path only after an atomic exclusive create. Its
+/// incomplete file is removed on failure; once fully synced, it survives even
+/// if recording the checksum or metadata fails.
+struct PendingArchive {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    complete: bool,
 }
 
-/// An archive holds every byte of a project's objects, so it is never
-/// world-readable, not even for an instant (PRD §11.2).
-fn create_private(path: &Path) -> Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+impl PendingArchive {
+    fn create(dir: &Path, file_name: &str) -> Result<Self> {
+        let (stem, ext) = match file_name.rsplit_once('.') {
+            Some((s, e)) => (s, Some(e)),
+            None => (file_name, None),
+        };
+        for n in 1..1000 {
+            let path = if n == 1 {
+                dir.join(file_name)
+            } else {
+                match ext {
+                    Some(e) => dir.join(format!("{stem}-{n}.{e}")),
+                    None => dir.join(format!("{stem}-{n}")),
+                }
+            };
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file: Some(file),
+                        complete: false,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(Error::failed(
+            "백업 파일 이름을 정할 수 없습니다",
+            format!("`{}`에 같은 이름의 파일이 너무 많습니다.", dir.display()),
+            "다른 저장 폴더를 지정하거나 오래된 백업을 정리하세요.",
+        ))
     }
-    let file = opts.open(path)?;
-    harden_file(path)?;
-    Ok(file)
+
+    async fn finish(&mut self, file: &mut tokio::fs::File) -> Result<()> {
+        file.flush().await?;
+        file.sync_all().await?;
+        self.complete = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingArchive {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn backup_plan(v: &BucketView, path: &Path, previous: usize) -> Plan {
@@ -1179,9 +1204,9 @@ pub async fn plan_backup(ctx: &Ctx, v: &BucketView, out_dir: &Path) -> Result<Pl
 
 /// BAK-001/002/003/004/007 for object storage. Streams every object into one
 /// local `0600` archive, reports transferred bytes, and can be cancelled
-/// between objects and between chunks. A cancelled or failed run deletes the
-/// partial file and leaves a `failed` record behind so the attempt stays
-/// visible.
+/// between objects and between chunks. A cancelled or failed run deletes only
+/// its own incomplete file and leaves a `failed` record behind. A completed
+/// archive is retained even if a later bookkeeping step fails.
 pub async fn backup(
     ctx: &Ctx,
     v: &BucketView,
@@ -1196,11 +1221,12 @@ pub async fn backup(
     let directory = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
 
     let created_at = util::now();
-    let path = unique_path(
+    let mut archive = PendingArchive::create(
         &directory,
         &backup_file_name(&v.bucket.bucket_name, created_at),
     )?;
-    let file_name = path
+    let file_name = archive
+        .path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("backup")
@@ -1220,22 +1246,27 @@ pub async fn backup(
     };
     ctx.store.insert_backup(&record)?;
 
-    let mut act = Activity::start(
+    let mut act = match Activity::start(
         &ctx.store,
         ctx.origin,
         "bucket",
         "backup",
         format!("`{}` 버킷을 객체 아카이브로 백업", v.bucket.bucket_name),
-    )?
-    .on_target(&v.target.id)
-    .on_resource(&v.bucket.id);
+    ) {
+        Ok(act) => act.on_target(&v.target.id).on_resource(&v.bucket.id),
+        Err(err) => {
+            record.status = BackupStatus::Failed;
+            let _ = ctx.store.insert_backup(&record);
+            return Err(err);
+        }
+    };
 
     let result = backup_inner(
         ctx,
         &x,
         v,
         &admin,
-        &path,
+        &mut archive,
         created_at,
         &mut record,
         r,
@@ -1247,12 +1278,32 @@ pub async fn backup(
         Ok(()) => record.status = BackupStatus::Ok,
         Err(_) => {
             record.status = BackupStatus::Failed;
-            record.size = 0;
-            record.checksum.clear();
-            let _ = std::fs::remove_file(&path);
+            if !archive.complete {
+                record.size = 0;
+                record.checksum.clear();
+            }
         }
     }
-    let _ = ctx.store.insert_backup(&record);
+    let saved = ctx.store.insert_backup(&record);
+    let result = match result {
+        Ok(()) => saved,
+        Err(err) => Err(err),
+    }
+    .map_err(|err| {
+        if archive.complete {
+            let diagnostic = err.as_diagnostic();
+            Error::failed(
+                format!(
+                    "백업 파일은 `{}`에 저장됐지만 기록을 완료하지 못했습니다",
+                    archive.path.display()
+                ),
+                format!("{}: {}", diagnostic.what, diagnostic.cause),
+                "저장된 파일을 보존했습니다. 파일과 백업 기록을 확인하세요.",
+            )
+        } else {
+            err
+        }
+    });
     act.finish(&result);
     result.map(|()| record)
 }
@@ -1263,7 +1314,7 @@ async fn backup_inner(
     x: &Executor,
     v: &BucketView,
     admin: &str,
-    path: &Path,
+    archive: &mut PendingArchive,
     created_at: DateTime<Utc>,
     record: &mut BackupRecord,
     r: &Reporter,
@@ -1275,6 +1326,7 @@ async fn backup_inner(
 
     r.step(1, 4, "객체 목록 조회");
     let objects = minio::list_objects(x, &v.engine, admin, bucket).await?;
+    validate_archive_objects(&objects)?;
     let manifest = Manifest {
         bucket: bucket.clone(),
         created_at,
@@ -1291,7 +1343,8 @@ async fn backup_inner(
     r.step(2, 4, format!("객체 {}개 스트리밍", manifest.objects.len()));
     let secrets = engine::minio_admin_env(&v.engine, admin)?;
     let written = {
-        let mut sink = tokio::fs::File::from_std(create_private(path)?);
+        let mut sink =
+            tokio::fs::File::from_std(archive.file.take().expect("backup file is opened once"));
         sink.write_all(&write_manifest(&manifest)?).await?;
         let mut written = 0u64;
         for object in &manifest.objects {
@@ -1320,23 +1373,21 @@ async fn backup_inner(
             }
             written += bytes;
         }
-        sink.flush().await?;
-        sink.sync_all().await?;
+        archive.finish(&mut sink).await?;
         written
     };
     act.step(format!("{} 스트리밍 완료", util::human_bytes(written)));
     r.step_done(2);
 
     r.step(3, 4, "체크섬 계산");
-    record.size = std::fs::metadata(path)?.len();
-    record.checksum = sha256_file(path).await?;
+    record.size = std::fs::metadata(&archive.path)?.len();
+    record.checksum = sha256_file(&archive.path).await?;
     r.step_done(3);
 
     r.step(4, 4, "기록 갱신");
-    let mut row = v.bucket.clone();
-    row.last_backup_at = Some(util::now());
-    ctx.store.update_bucket(&row)?;
-    act.step(format!("{} 저장", path.display()));
+    ctx.store
+        .update_bucket_backup_time(&v.bucket.id, &util::now())?;
+    act.step(format!("{} 저장", archive.path.display()));
     r.step_done(4);
     Ok(())
 }
@@ -1659,6 +1710,92 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_creation_only_removes_owned_resources_and_keeps_nonempty_buckets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let docker = dir.path().join("docker");
+        let state = util::shell_quote(&dir.path().display().to_string());
+        let script = format!("#!/bin/sh\nstate={state}\n")
+            + r#"
+case "$*" in
+  *"svcacct rm"*)
+    IFS= read -r key
+    rm "$state/key-$key" ;;
+  *"mc --json rb "*)
+    for arg in "$@"; do target="$arg"; done
+    bucket="${target##*/}"
+    case "$*" in *--force*) rm -rf "$state/bucket-$bucket" ;; *) rmdir "$state/bucket-$bucket" ;; esac ;;
+  *) exit 1 ;;
+esac
+"#;
+        std::fs::write(&docker, script).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let x = Executor::Local {
+            docker: docker.display().to_string(),
+        };
+        let engine = engine_row();
+        let bucket = dir.path().join("bucket-ours-dev");
+        let competing_key = dir.path().join("key-SHAREDKEY");
+        std::fs::create_dir(&bucket).unwrap();
+        std::fs::write(&competing_key, b"other operation").unwrap();
+
+        assert!(undo_created_resources(
+            &x,
+            &engine,
+            "admin-secret",
+            "ours-dev",
+            "SHAREDKEY",
+            &BucketCreation::default()
+        )
+        .await
+        .is_empty());
+        assert!(bucket.exists());
+        assert_eq!(std::fs::read(&competing_key).unwrap(), b"other operation");
+
+        assert!(undo_created_resources(
+            &x,
+            &engine,
+            "admin-secret",
+            "ours-dev",
+            "SHAREDKEY",
+            &BucketCreation {
+                bucket: true,
+                access_key: false
+            },
+        )
+        .await
+        .is_empty());
+        assert!(!bucket.exists());
+        assert_eq!(std::fs::read(&competing_key).unwrap(), b"other operation");
+
+        std::fs::create_dir(&bucket).unwrap();
+        std::fs::write(bucket.join("object"), b"another writer").unwrap();
+        let owned_key = dir.path().join("key-OWNEDKEY");
+        std::fs::write(&owned_key, b"ours").unwrap();
+        let problems = undo_created_resources(
+            &x,
+            &engine,
+            "admin-secret",
+            "ours-dev",
+            "OWNEDKEY",
+            &BucketCreation {
+                bucket: true,
+                access_key: true,
+            },
+        )
+        .await;
+        assert!(!problems.is_empty());
+        assert!(!owned_key.exists());
+        assert_eq!(
+            std::fs::read(bucket.join("object")).unwrap(),
+            b"another writer"
+        );
+        assert_eq!(std::fs::read(competing_key).unwrap(), b"other operation");
+    }
+
     fn bucket_row() -> ManagedBucket {
         ManagedBucket {
             id: "bkt-1".into(),
@@ -1845,7 +1982,7 @@ mod tests {
             "버킷 letsbid-dev 및 액세스 키 자동 생성 생성"
         );
         let detail = steps[0].detail.as_deref().unwrap();
-        assert!(detail.contains("linf-letsbid-dev"), "{detail}");
+        assert!(detail.contains("전용 정책"), "{detail}");
         assert!(detail.contains("이 버킷에만 접근 허용"), "{detail}");
         assert_eq!(steps[1].kind, StepKind::Verify);
         assert_eq!(steps[1].title, "접속 테스트");
@@ -1877,7 +2014,7 @@ mod tests {
         assert!(rendered.contains("42개"), "{rendered}");
         assert!(rendered.contains("84.0 MB"), "{rendered}");
         assert!(rendered.contains("백업 기록이 없습니다"), "{rendered}");
-        assert!(rendered.contains("linf-letsbid-dev"), "{rendered}");
+        assert!(rendered.contains("전용 정책"), "{rendered}");
     }
 
     #[test]
@@ -1935,6 +2072,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn simultaneous_archive_reservations_never_overwrite_each_other() {
+        use std::io::Write;
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|n| {
+                let dir = dir.path().to_path_buf();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut archive = PendingArchive::create(&dir, "bucket.objects").unwrap();
+                    archive.file.as_mut().unwrap().write_all(&[n]).unwrap();
+                    archive.complete = true;
+                    archive.path.clone()
+                })
+            })
+            .collect();
+        let paths: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_ne!(paths[0], paths[1]);
+        let mut contents: Vec<_> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        contents.sort();
+        assert_eq!(contents, vec![vec![0], vec![1]]);
+    }
+
+    #[tokio::test]
+    async fn failed_archive_cleanup_never_deletes_an_existing_or_completed_backup() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("bucket.objects");
+        std::fs::write(&original, b"existing backup").unwrap();
+        let mut partial = PendingArchive::create(dir.path(), "bucket.objects").unwrap();
+        let partial_path = partial.path.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&partial_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "backup file must be private");
+        }
+        partial
+            .file
+            .as_mut()
+            .unwrap()
+            .write_all(b"partial")
+            .unwrap();
+        std::mem::drop(partial);
+        assert!(!partial_path.exists());
+        assert_eq!(std::fs::read(&original).unwrap(), b"existing backup");
+
+        let mut complete = PendingArchive::create(dir.path(), "bucket.objects").unwrap();
+        let complete_path = complete.path.clone();
+        let mut sink = tokio::fs::File::from_std(complete.file.take().unwrap());
+        tokio::io::AsyncWriteExt::write_all(&mut sink, b"complete")
+            .await
+            .unwrap();
+        complete.finish(&mut sink).await.unwrap();
+        std::mem::drop(sink);
+        std::mem::drop(complete);
+        assert_eq!(std::fs::read(&complete_path).unwrap(), b"complete");
+        assert_eq!(std::fs::read(&original).unwrap(), b"existing backup");
+    }
+
     // -- endpoints ----------------------------------------------------------
 
     #[test]
@@ -1963,6 +2168,66 @@ mod tests {
         assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), 2);
         assert_eq!(parse_manifest(&bytes).unwrap(), m);
         assert_eq!(m.body_bytes(), 11);
+    }
+
+    #[test]
+    fn archives_reject_ambiguous_paths_before_restoring_any_objects() {
+        let safe = manifest_of(vec![
+            object("dir/file.txt", 0),
+            object(" leading and trailing ", 0),
+            object("  ", 0),
+            object("한글/이름 #?%+ \t.txt", 0),
+        ]);
+        assert!(validate_archive_objects(&safe.objects).is_ok());
+        assert_eq!(
+            parse_manifest(&write_manifest(&safe).unwrap()).unwrap(),
+            safe
+        );
+
+        for key in [
+            "",
+            "/leading",
+            "trailing/",
+            "double//slash",
+            "scheme://name",
+            "one/./two",
+            "one/../two",
+            ".",
+            "..",
+            "back\\slash",
+            "nul\0byte",
+        ] {
+            let manifest = manifest_of(vec![object("safe.txt", 0), object(key, 0)]);
+            assert!(
+                matches!(
+                    validate_archive_objects(&manifest.objects),
+                    Err(Error::Refused(_))
+                ),
+                "backup must refuse {key:?}"
+            );
+            let encoded = write_manifest(&manifest).unwrap();
+            let err = parse_manifest(&encoded).unwrap_err();
+            assert!(
+                matches!(&err, Error::Refused(_)),
+                "restore must refuse {key:?}"
+            );
+            assert!(err.to_string().contains("정규화"), "{err}");
+        }
+    }
+
+    #[test]
+    fn recursive_file_listing_allows_nested_paths_but_rejects_folder_objects() {
+        let nested = minio::parse_ls_json(
+            r#"{"status":"success","type":"file","key":"dir/file.txt","size":3}"#,
+        );
+        assert_eq!(nested[0].key, "dir/file.txt");
+        assert!(validate_archive_objects(&nested).is_ok());
+        let folder_object =
+            minio::parse_ls_json(r#"{"status":"success","type":"folder","key":"dir/","size":0}"#);
+        assert!(matches!(
+            validate_archive_objects(&folder_object),
+            Err(Error::Refused(_))
+        ));
     }
 
     #[test]

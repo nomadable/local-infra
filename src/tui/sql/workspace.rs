@@ -294,6 +294,7 @@ pub(crate) async fn run_in_terminal_with_start(
             Ok(size) => Rect::new(0, 0, size.width, size.height),
             Err(error) => break Err(error.into()),
         };
+        workspace.keep_cursor_visible(area);
         if let Err(error) = terminal.draw(|frame| render::draw(frame, &workspace)) {
             break Err(error.into());
         }
@@ -560,6 +561,7 @@ impl Workspace {
     }
 
     fn execute(&mut self, whole: bool) {
+        self.completions.clear();
         if !self.connected || self.results.running {
             self.status = if self.results.running {
                 "query가 이미 실행 중입니다".into()
@@ -820,7 +822,6 @@ impl Workspace {
         if let Err(error) = self.buffers.persist_if_due() {
             self.status = format!("buffer recovery 저장 실패: {error}");
         }
-        self.keep_cursor_visible();
     }
 
     fn on_terminal_event(&mut self, event: Event, area: Rect) {
@@ -943,7 +944,7 @@ impl Workspace {
             return;
         }
         let buffer = self.buffers.active();
-        let line_count = buffer.text.lines().count().max(1);
+        let line_count = buffer.lines().count();
         let line_width = line_count.to_string().len() as u16;
         let line = (self.editor_scroll + row.saturating_sub(inner.y) as usize)
             .min(line_count.saturating_sub(1));
@@ -957,7 +958,6 @@ impl Workspace {
             .active_mut()
             .set_cursor(line, text_column, select);
         self.completions.clear();
-        self.keep_cursor_visible();
     }
 
     fn click_results(&mut self, area: Rect, column: u16, row: u16) {
@@ -990,7 +990,6 @@ impl Workspace {
             self.focus = Pane::Editor;
             self.buffers.active_mut().move_vertical(delta, false);
             self.completions.clear();
-            self.keep_cursor_visible();
         } else if areas
             .results
             .is_some_and(|pane| render::contains(pane, column, row))
@@ -1424,7 +1423,7 @@ impl Workspace {
     }
 
     fn consume_completion(&mut self, key: KeyEvent) -> bool {
-        if self.completions.is_empty() {
+        if self.completions.is_empty() || !key.modifiers.is_empty() {
             return false;
         }
         match key.code {
@@ -1507,19 +1506,28 @@ impl Workspace {
         });
     }
 
-    fn keep_cursor_visible(&mut self) {
-        let (line, column) = self.buffers.active().line_column();
-        const HEIGHT: usize = 12;
-        const WIDTH: usize = 60;
+    fn keep_cursor_visible(&mut self, area: Rect) {
+        let Some(editor) = render::workbench_areas(area, self.fullscreen).editor else {
+            return;
+        };
+        let inner = render::panel_inner(editor);
+        let buffer = self.buffers.active();
+        let gutter = buffer.lines().count().to_string().len() + 3;
+        let width = (inner.width as usize).saturating_sub(gutter);
+        let height = inner.height as usize;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let (line, column) = buffer.line_column();
         if line < self.editor_scroll {
             self.editor_scroll = line;
-        } else if line >= self.editor_scroll + HEIGHT {
-            self.editor_scroll = line + 1 - HEIGHT;
+        } else if line >= self.editor_scroll + height {
+            self.editor_scroll = line + 1 - height;
         }
         if column < self.editor_horizontal {
             self.editor_horizontal = column;
-        } else if column >= self.editor_horizontal + WIDTH {
-            self.editor_horizontal = column + 1 - WIDTH;
+        } else if column >= self.editor_horizontal + width {
+            self.editor_horizontal = column + 1 - width;
         }
     }
 
@@ -1626,5 +1634,201 @@ mod tests {
         );
         assert!(automatic_completion_range("select 'se", 10).is_none());
         assert!(automatic_completion_range("-- se", 5).is_none());
+    }
+
+    #[test]
+    fn shortcuts_and_mouse_use_the_real_workspace_input_path() {
+        const CHILD: &str = "LINF_SQL_WORKSPACE_INPUT_TEST_CHILD";
+        let child_root = std::env::var_os(CHILD);
+        let isolated_child = child_root.as_ref().is_some_and(|root| {
+            std::env::var_os("LINF_STATE_DIR").as_ref() == Some(root)
+                && std::path::Path::new(root)
+                    .join("sql-workspace-test.marker")
+                    .is_file()
+        });
+        if !isolated_child {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("sql-workspace-test.marker"), "").unwrap();
+            std::fs::write(
+                root.path().join("config.toml"),
+                "[secrets]\nmode = \"none\"\n",
+            )
+            .unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::shortcuts_and_mouse_use_the_real_workspace_input_path");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(name)
+                .arg("--exact")
+                .arg("--nocapture")
+                .env(CHILD, root.path())
+                .env("LINF_STATE_DIR", root.path())
+                .env("HOME", root.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("workspace input test ran"),
+                "workspace child failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        println!("workspace input test ran");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let ctx = Arc::new(Ctx::open(Origin::Tui).unwrap());
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let mut workspace = Workspace::new(ctx, String::new(), false, None, events).unwrap();
+        let area = Rect::new(0, 0, 120, 40);
+        let sql = "select 1 as sel";
+        workspace.connected = true;
+        workspace.buffers.active_mut().insert(sql);
+        workspace.update_completions(false);
+        assert!(!workspace.completions.is_empty());
+
+        workspace.on_terminal_event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            area,
+        );
+        assert_eq!(workspace.last_sql.as_deref(), Some(sql));
+        assert!(workspace.results.running);
+        assert_eq!(workspace.buffers.active().text, sql);
+        assert!(workspace.completions.is_empty());
+
+        workspace.results.running = false;
+        workspace.focus = Pane::Editor;
+        workspace.last_sql = None;
+        workspace.update_completions(false);
+        workspace.on_terminal_event(
+            Event::Key(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE)),
+            area,
+        );
+        assert_eq!(workspace.last_sql.as_deref(), Some(sql));
+        assert!(workspace.results.running);
+        assert_eq!(workspace.buffers.active().text, sql);
+        assert!(workspace.completions.is_empty());
+
+        workspace.results.running = false;
+        workspace.focus = Pane::Editor;
+        workspace.update_completions(false);
+        workspace.on_terminal_event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            area,
+        );
+        assert_eq!(workspace.buffers.active().text, "select 1 as SELECT");
+
+        workspace
+            .buffers
+            .active_mut()
+            .replace_all("한글abcd\nnext".into());
+        let editor = render::workbench_areas(area, None).editor.unwrap();
+        let inner = render::panel_inner(editor);
+        let text_start = inner.x + 4;
+        let mouse = |kind, column, row| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        workspace.on_terminal_event(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                text_start + 4,
+                inner.y,
+            ),
+            area,
+        );
+        let buffer = workspace.buffers.active();
+        assert_eq!(&buffer.text[..buffer.cursor], "한글");
+        workspace.on_terminal_event(
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                text_start + 6,
+                inner.y,
+            ),
+            area,
+        );
+        assert_eq!(workspace.buffers.active().selected_text(), Some("ab"));
+
+        workspace.editor_horizontal = 3;
+        workspace.on_terminal_event(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                text_start + 1,
+                inner.y,
+            ),
+            area,
+        );
+        let buffer = workspace.buffers.active();
+        assert_eq!(&buffer.text[..buffer.cursor], "한글");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        terminal
+            .draw(|frame| render::draw(frame, &workspace))
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        assert_eq!(screen.cell((text_start, inner.y)).unwrap().symbol(), " ");
+        assert_eq!(
+            screen.cell((text_start + 1, inner.y)).unwrap().symbol(),
+            "a"
+        );
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            ratatui::layout::Position::new(text_start + 1, inner.y)
+        );
+
+        workspace.editor_horizontal = 0;
+        workspace.buffers.active_mut().replace_all("한글\n".into());
+        workspace.on_terminal_event(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                text_start,
+                inner.y + 1,
+            ),
+            area,
+        );
+        assert_eq!(workspace.buffers.active().line_column(), (1, 0));
+
+        let long = format!("{}한글abcd", "x".repeat(inner.width as usize));
+        workspace.buffers.active_mut().replace_all(long);
+        let buffer = workspace.buffers.active_mut();
+        buffer.cursor = buffer.text.len();
+        workspace.keep_cursor_visible(area);
+        assert!(workspace.editor_horizontal > 0);
+        terminal
+            .draw(|frame| render::draw(frame, &workspace))
+            .unwrap();
+        let cursor_x = text_start
+            + (workspace.buffers.active().line_column().1 - workspace.editor_horizontal) as u16;
+        assert!(cursor_x < inner.right());
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            ratatui::layout::Position::new(cursor_x, inner.y)
+        );
+        assert_eq!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((cursor_x - 1, inner.y))
+                .unwrap()
+                .symbol(),
+            "d"
+        );
+        workspace.on_terminal_event(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                cursor_x - 2,
+                inner.y,
+            ),
+            area,
+        );
+        let buffer = workspace.buffers.active();
+        assert!(buffer.text[..buffer.cursor].ends_with("한글ab"));
     }
 }

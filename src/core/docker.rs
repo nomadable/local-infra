@@ -127,6 +127,30 @@ pub async fn require_daemon(x: &Executor) -> Result<DockerInfo> {
 // Containers
 // ---------------------------------------------------------------------------
 
+fn inspect_reports_missing(out: &Output, kind: &str, name: &str) -> bool {
+    let stderr = out.stderr_str();
+    let generic = format!("Error: No such object: {name}");
+    if stderr == generic {
+        return true;
+    }
+    match kind {
+        "container" => {
+            stderr == format!("Error: No such container: {name}")
+                || stderr == format!("Error response from daemon: No such container: {name}")
+        }
+        "volume" => {
+            stderr == format!("Error response from daemon: get {name}: no such volume")
+                || stderr == format!("Error response from daemon: no such volume: {name}")
+                || stderr == format!("Error: No such volume: {name}")
+        }
+        "image" => {
+            stderr == format!("Error: No such image: {name}")
+                || stderr == format!("Error response from daemon: No such image: {name}")
+        }
+        _ => false,
+    }
+}
+
 /// Live state of one container. A missing container is `EngineStatus::missing`,
 /// not an error (ENG-004).
 pub async fn container_status(x: &Executor, name: &str) -> Result<EngineStatus> {
@@ -141,7 +165,16 @@ pub async fn container_status(x: &Executor, name: &str) -> Result<EngineStatus> 
     ];
     let out = x.run(&argv).await?;
     if !out.ok() {
-        return Ok(EngineStatus::missing());
+        return if inspect_reports_missing(&out, "container", name) {
+            Ok(EngineStatus::missing())
+        } else {
+            Err(x.failure(
+                &argv,
+                &out,
+                "컨테이너 상태를 조회할 수 없습니다",
+                "Docker 연결과 권한을 확인하세요.",
+            ))
+        };
     }
     let text = out.stdout_str();
     let mut parts = text.split('\t');
@@ -182,7 +215,12 @@ pub async fn container_labels(x: &Executor, name: &str) -> Result<BTreeMap<Strin
     ];
     let out = x.run(&argv).await?;
     if !out.ok() {
-        return Ok(BTreeMap::new());
+        return Err(x.failure(
+            &argv,
+            &out,
+            "컨테이너 label을 조회할 수 없습니다",
+            "Docker 연결과 권한을 확인하세요.",
+        ));
     }
     Ok(parse_labels(&out.stdout_str()))
 }
@@ -264,6 +302,18 @@ pub async fn require_managed(x: &Executor, name: &str) -> Result<()> {
         "컨테이너 `{name}`은(는) local-infra가 생성하지 않았습니다. \
          이 앱은 `{LABEL_MANAGED}=true` label이 있는 리소스만 변경합니다."
     )))
+}
+
+/// Require both the management label and the target that owns this container.
+pub async fn require_owned_container(x: &Executor, name: &str, target_id: &str) -> Result<()> {
+    require_managed(x, name).await?;
+    let labels = container_labels(x, name).await?;
+    if labels.get(LABEL_TARGET).map(String::as_str) != Some(target_id) {
+        return Err(Error::Refused(format!(
+            "컨테이너 `{name}`의 Target이 등록된 엔진과 다릅니다. 변경하지 않습니다."
+        )));
+    }
+    Ok(())
 }
 
 /// Everything needed to create an engine container.
@@ -503,30 +553,19 @@ pub async fn volume_exists(x: &Executor, name: &str) -> Result<bool> {
         "inspect".into(),
         name.to_string(),
     ];
-    Ok(x.run(&argv).await?.ok())
-}
-
-/// Names of every volume on the target. Used by reset to catch leftovers
-/// that SQLite no longer knows about.
-pub async fn list_volume_names(x: &Executor) -> Result<Vec<String>> {
-    let argv = vec![
-        x.docker_bin().to_string(),
-        "volume".into(),
-        "ls".into(),
-        "--format".into(),
-        "{{.Name}}".into(),
-    ];
     let out = x.run(&argv).await?;
-    if !out.ok() {
-        return Ok(Vec::new());
+    if out.ok() {
+        Ok(true)
+    } else if inspect_reports_missing(&out, "volume", name) {
+        Ok(false)
+    } else {
+        Err(x.failure(
+            &argv,
+            &out,
+            "볼륨을 조회할 수 없습니다",
+            "Docker 연결과 권한을 확인하세요.",
+        ))
     }
-    Ok(out
-        .stdout_str()
-        .lines()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .collect())
 }
 
 pub async fn create_volume(
@@ -560,29 +599,37 @@ pub async fn volume_labels(x: &Executor, name: &str) -> Result<BTreeMap<String, 
     ];
     let out = x.run(&argv).await?;
     if !out.ok() {
-        return Ok(BTreeMap::new());
+        return Err(x.failure(
+            &argv,
+            &out,
+            "볼륨 label을 조회할 수 없습니다",
+            "Docker 연결과 권한을 확인하세요.",
+        ));
     }
     Ok(parse_labels(&out.stdout_str()))
 }
 
-/// Volume deletion is irreversible, so the managed check is on the volume
-/// itself, not on the engine that references it (PRD §11.4).
-pub async fn remove_volume(x: &Executor, name: &str) -> Result<()> {
+/// Check the live volume's management and target labels before reuse or removal.
+pub async fn require_owned_volume(x: &Executor, name: &str, target_id: &str) -> Result<()> {
+    let labels = volume_labels(x, name).await?;
+    if labels.get(LABEL_MANAGED).map(String::as_str) != Some("true")
+        || labels.get(LABEL_TARGET).map(String::as_str) != Some(target_id)
+    {
+        return Err(Error::Refused(format!(
+            "볼륨 `{name}`의 관리 label 또는 Target이 등록된 엔진과 다릅니다. 변경하지 않습니다."
+        )));
+    }
+    Ok(())
+}
+
+/// Volume deletion is irreversible, so check ownership on the volume itself.
+pub async fn remove_volume(x: &Executor, name: &str, target_id: &str) -> Result<()> {
     if !volume_exists(x, name).await? {
         return Err(Error::NotFound(format!(
             "볼륨 `{name}`을(를) 찾을 수 없습니다."
         )));
     }
-    let managed = volume_labels(x, name)
-        .await?
-        .get(LABEL_MANAGED)
-        .map(|v| v == "true")
-        .unwrap_or(false);
-    if !managed {
-        return Err(Error::Refused(format!(
-            "볼륨 `{name}`은(는) local-infra가 생성하지 않았습니다. 삭제하지 않습니다."
-        )));
-    }
+    require_owned_volume(x, name, target_id).await?;
     let argv = vec![
         x.docker_bin().to_string(),
         "volume".into(),
@@ -609,7 +656,19 @@ pub async fn image_exists(x: &Executor, image: &str) -> Result<bool> {
         "inspect".into(),
         image.to_string(),
     ];
-    Ok(x.run(&argv).await?.ok())
+    let out = x.run(&argv).await?;
+    if out.ok() {
+        Ok(true)
+    } else if inspect_reports_missing(&out, "image", image) {
+        Ok(false)
+    } else {
+        Err(x.failure(
+            &argv,
+            &out,
+            "이미지를 조회할 수 없습니다",
+            "Docker 연결과 권한을 확인하세요.",
+        ))
+    }
 }
 
 pub async fn pull_image(x: &Executor, image: &str) -> Result<()> {
@@ -648,7 +707,12 @@ pub async fn port_holder(x: &Executor, port: u16) -> Result<Option<PortHolder>> 
     ];
     let out = x.run(&argv).await?;
     if !out.ok() {
-        return Ok(None);
+        return Err(x.failure(
+            &argv,
+            &out,
+            "사용 중인 포트를 조회할 수 없습니다",
+            "Docker 연결과 권한을 확인하세요.",
+        ));
     }
     Ok(find_port_holder(&out.stdout_str(), port))
 }
@@ -718,29 +782,6 @@ pub async fn list_containers(x: &Executor) -> Result<Vec<ForeignContainer>> {
         ));
     }
     Ok(out.stdout_str().lines().filter_map(parse_ps_line).collect())
-}
-
-pub async fn list_managed_container_names(x: &Executor) -> Result<Vec<String>> {
-    let argv = vec![
-        x.docker_bin().to_string(),
-        "ps".into(),
-        "--all".into(),
-        "--filter".into(),
-        format!("label={LABEL_MANAGED}=true"),
-        "--format".into(),
-        "{{.Names}}".into(),
-    ];
-    let out = x.run(&argv).await?;
-    if !out.ok() {
-        return Ok(Vec::new());
-    }
-    Ok(out
-        .stdout_str()
-        .lines()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .collect())
 }
 
 /// `id\tname\timage\tstate\tports\tlabels` → `(ForeignContainer, managed)`.
@@ -1099,5 +1140,74 @@ mod tests {
             .as_diagnostic()
             .what
             .contains("Docker에 연결할 수 없습니다"));
+    }
+    #[cfg(unix)]
+    fn fake_docker(dir: &std::path::Path, script: &str) -> Executor {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("docker");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Executor::Local {
+            docker: path.display().to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn docker_queries_distinguish_missing_from_daemon_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let x = fake_docker(
+            dir.path(),
+            r#"
+for last in "$@"; do :; done
+if [ "$last" != missing ]; then
+  echo "permission denied" >&2
+  exit 1
+fi
+case "$1 $2" in
+  "inspect --type") echo "Error: No such object: $last" >&2 ;;
+  "volume inspect") echo "Error response from daemon: get $last: no such volume" >&2 ;;
+  "image inspect") echo "Error: No such image: $last" >&2 ;;
+esac
+exit 1
+"#,
+        );
+        assert!(!container_status(&x, "missing").await.unwrap().exists);
+        assert!(!volume_exists(&x, "missing").await.unwrap());
+        assert!(!image_exists(&x, "missing").await.unwrap());
+        assert!(container_status(&x, "present").await.is_err());
+        assert!(volume_exists(&x, "present").await.is_err());
+        assert!(image_exists(&x, "present").await.is_err());
+        assert!(container_labels(&x, "present").await.is_err());
+        assert!(volume_labels(&x, "present").await.is_err());
+        assert!(port_holder(&x, 5432).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_a_volume_requires_the_expected_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let x = fake_docker(
+            dir.path(),
+            r#"
+case "$1 $2" in
+  "volume inspect")
+    if [ "$3" = "--format" ]; then
+      printf 'local-infra.managed=true\nlocal-infra.target-id=other\n'
+    else
+      echo '[]'
+    fi ;;
+  "volume rm") touch "$0.removed" ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        assert!(matches!(
+            remove_volume(&x, "data", "expected").await,
+            Err(Error::Refused(_))
+        ));
+        assert!(!dir.path().join("docker.removed").exists());
+        remove_volume(&x, "data", "other").await.unwrap();
+        assert!(dir.path().join("docker.removed").exists());
     }
 }

@@ -11,6 +11,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const BG: Color = Color::Rgb(13, 15, 18);
 const PANEL: Color = Color::Rgb(20, 23, 28);
@@ -89,7 +91,7 @@ pub(crate) fn completion_area(area: Rect, workspace: &Workspace) -> Rect {
     if line < workspace.editor_scroll {
         return fallback;
     }
-    let line_width = buffer.text.lines().count().max(1).to_string().len() as u16;
+    let line_width = buffer.lines().count().to_string().len() as u16;
     let cursor_x =
         inner.x + line_width + 3 + column.saturating_sub(workspace.editor_horizontal) as u16;
     let cursor_y = inner.y + (line - workspace.editor_scroll) as u16;
@@ -334,7 +336,7 @@ fn editor(frame: &mut Frame, workspace: &Workspace, area: Rect) {
     let selection = workspace.current_selection();
     let mut lines = Vec::new();
     let mut start = 0usize;
-    let line_count_width = buffer.text.lines().count().max(1).to_string().len();
+    let line_count_width = buffer.lines().count().to_string().len();
     for (line_index, text) in buffer.text.split('\n').enumerate() {
         let end = start + text.len();
         if line_index >= workspace.editor_scroll && lines.len() < inner.height as usize {
@@ -342,11 +344,9 @@ fn editor(frame: &mut Frame, workspace: &Workspace, area: Rect) {
                 format!("{:>width$} │ ", line_index + 1, width = line_count_width),
                 Style::default().fg(MUTED),
             )];
-            spans.extend(styled_line(
-                &buffer.text,
-                start..end,
-                &tokens,
-                selection.clone(),
+            spans.extend(scroll_editor_line(
+                styled_line(&buffer.text, start..end, &tokens, selection.clone()),
+                workspace.editor_horizontal,
             ));
             lines.push(Line::from(spans));
         }
@@ -384,52 +384,90 @@ fn styled_line(
     if line.is_empty() {
         return vec![Span::raw("")];
     }
-    let mut boundaries = vec![line.start, line.end];
-    for token in tokens {
-        if token.range.end > line.start && token.range.start < line.end {
-            boundaries.push(token.range.start.max(line.start));
-            boundaries.push(token.range.end.min(line.end));
+    let mut spans = Vec::new();
+    let mut token_index = tokens.partition_point(|token| token.range.end <= line.start);
+    let mut run: Option<(usize, Style)> = None;
+    for (offset, grapheme) in source[line.clone()].grapheme_indices(true) {
+        let start = line.start + offset;
+        let end = start + grapheme.len();
+        while token_index < tokens.len() && tokens[token_index].range.end <= start {
+            token_index += 1;
         }
-    }
-    if let Some(selection) = &selection {
-        if selection.end > line.start && selection.start < line.end {
-            boundaries.push(selection.start.max(line.start));
-            boundaries.push(selection.end.min(line.end));
-        }
-    }
-    boundaries.sort_unstable();
-    boundaries.dedup();
-    boundaries
-        .windows(2)
-        .filter(|window| window[0] < window[1])
-        .map(|window| {
-            let range = window[0]..window[1];
-            let kind = tokens
-                .iter()
-                .find(|token| token.range.start <= range.start && token.range.end >= range.end)
-                .map(|token| token.kind);
-            let mut style = match kind {
-                Some(TokenKind::Keyword) => Style::default()
-                    .fg(Color::Rgb(128, 185, 255))
-                    .add_modifier(Modifier::BOLD),
-                Some(TokenKind::String) => Style::default().fg(Color::Rgb(174, 215, 130)),
-                Some(TokenKind::Comment) => {
-                    Style::default().fg(MUTED).add_modifier(Modifier::ITALIC)
-                }
-                Some(TokenKind::Number) => Style::default().fg(Color::Rgb(224, 173, 255)),
-                Some(TokenKind::Identifier) | Some(TokenKind::Symbol) | None => {
-                    Style::default().fg(TEXT)
-                }
-            };
-            if selection
-                .as_ref()
-                .is_some_and(|selection| selection.start < range.end && selection.end > range.start)
-            {
-                style = style.bg(SELECT);
+        let kind = tokens
+            .get(token_index)
+            .filter(|token| token.range.contains(&start))
+            .map(|token| token.kind);
+        let mut style = match kind {
+            Some(TokenKind::Keyword) => Style::default()
+                .fg(Color::Rgb(128, 185, 255))
+                .add_modifier(Modifier::BOLD),
+            Some(TokenKind::String) => Style::default().fg(Color::Rgb(174, 215, 130)),
+            Some(TokenKind::Comment) => Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+            Some(TokenKind::Number) => Style::default().fg(Color::Rgb(224, 173, 255)),
+            Some(TokenKind::Identifier) | Some(TokenKind::Symbol) | None => {
+                Style::default().fg(TEXT)
             }
-            Span::styled(source[range].to_string(), style)
-        })
-        .collect()
+        };
+        if selection
+            .as_ref()
+            .is_some_and(|selection| selection.start < end && selection.end > start)
+        {
+            style = style.bg(SELECT);
+        }
+        match run {
+            Some((run_start, previous)) if previous != style => {
+                spans.push(Span::styled(source[run_start..start].to_string(), previous));
+                run = Some((start, style));
+            }
+            None => run = Some((start, style)),
+            _ => {}
+        }
+    }
+    if let Some((run_start, style)) = run {
+        spans.push(Span::styled(source[run_start..line.end].to_string(), style));
+    }
+    spans
+}
+
+fn scroll_editor_line(mut spans: Vec<Span<'static>>, mut offset: usize) -> Vec<Span<'static>> {
+    if offset == 0 {
+        return spans;
+    }
+    let mut discarded = 0;
+    for span in &mut spans {
+        let mut start = span.content.len();
+        let mut padding = 0;
+        for (index, grapheme) in span.content.grapheme_indices(true) {
+            let width = UnicodeWidthStr::width(grapheme);
+            if offset < width {
+                padding = width - offset;
+                start = index + grapheme.len();
+                offset = 0;
+                break;
+            }
+            offset -= width;
+            if offset == 0 {
+                start = index + grapheme.len();
+                break;
+            }
+        }
+        if offset > 0 {
+            discarded += 1;
+            continue;
+        }
+        if start == span.content.len() && padding == 0 {
+            discarded += 1;
+        } else {
+            let text = span.content.to_mut();
+            text.replace_range(..start, "");
+            for _ in 0..padding {
+                text.insert(0, ' ');
+            }
+        }
+        break;
+    }
+    drop(spans.drain(..discarded));
+    spans
 }
 
 fn results(frame: &mut Frame, workspace: &Workspace, area: Rect) {
@@ -848,5 +886,37 @@ mod tests {
         assert!(fullscreen.catalog.is_none());
         assert!(fullscreen.editor.is_none());
         assert_eq!(fullscreen.results, Some(Rect::new(0, 2, 120, 36)));
+    }
+
+    #[test]
+    fn editor_renders_and_scrolls_whole_graphemes_by_cell_width() {
+        let text = "e\u{301}👨‍👩‍👧‍👦한a";
+        let tokens = statement::tokens(text);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 1)).unwrap();
+        let spans = styled_line(text, 0..text.len(), &tokens, None);
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(Paragraph::new(Line::from(spans)), area);
+            })
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        assert_eq!(screen.cell((0, 0)).unwrap().symbol(), "e\u{301}");
+        assert_eq!(screen.cell((1, 0)).unwrap().symbol(), "👨‍👩‍👧‍👦");
+        assert_eq!(screen.cell((3, 0)).unwrap().symbol(), "한");
+        assert_eq!(screen.cell((5, 0)).unwrap().symbol(), "a");
+
+        let spans = scroll_editor_line(styled_line(text, 0..text.len(), &tokens, None), 2);
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(Paragraph::new(Line::from(spans)), area);
+            })
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        assert_eq!(screen.cell((0, 0)).unwrap().symbol(), " ");
+        assert_eq!(screen.cell((1, 0)).unwrap().symbol(), "한");
+        assert_eq!(screen.cell((3, 0)).unwrap().symbol(), "a");
     }
 }

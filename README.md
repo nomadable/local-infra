@@ -328,6 +328,12 @@ linf engine rm local postgres 17 --volume --yes
 
 `reset`은 등록 정보와 앱이 만든 Docker 리소스를 제거합니다. 실제 사용 중인 데이터가 없는지 반드시 확인하세요.
 
+PostgreSQL 덤프에는 SQL 명령이 포함됩니다. 복원은 관리자 권한으로 실행하므로 **신뢰하는 출처의 백업만** 사용하세요. 임시 DB를 이용한 복원도 악의적으로 작성된 덤프의 다른 DB 변경을 막지 못합니다.
+
+DB 덮어쓰기 복원은 새 DB에 먼저 복원한 후 교체합니다. 이전 DB는 별도 이름으로 보존되므로 추가 저장 공간이 필요합니다. 복원 결과에 표시되는 이름과 복구 SQL을 안전한 곳에 보관하세요. 이전 DB가 프로젝트 계정을 소유하고 있으면 프로젝트 DB 삭제 전에 해당 의존성을 정리해야 합니다.
+
+예전 버전에서 만든 plain SQL 백업은 원본 DB 계정 이름에 의존할 수 있습니다. 해당 계정이 없다면 복원이 안전하게 실패합니다. 원본 계정을 복구하거나 원본에서 새 백업을 만드세요.
+
 ## 셸 자동완성
 
 ```sh
@@ -407,11 +413,11 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 
-# Docker가 실행 중인 로컬 환경에서만: 실제 엔진·DB·버킷·백업 E2E
+# Linux rootless Docker 환경에서 독립 데몬을 실행하는 E2E
 scripts/e2e-local.sh
 ```
 
-E2E 스크립트는 전용 임시 상태 디렉터리를 쓰고, 기본적으로 종료 시 정리합니다. `linf-postgres-17`, `linf-minio-latest` 컨테이너나 같은 이름의 volume이 이미 있으면 **삭제하지 않고 즉시 중단**합니다. 공유 Docker daemon이나 실제 리소스가 있는 환경에서는 실행하지 마세요. 결과를 남겨 조사하려면 `KEEP=1 scripts/e2e-local.sh`를 사용합니다.
+E2E 스크립트는 실행마다 독립된 rootless Docker 데몬과 임시 상태 디렉터리를 사용하며, 기존 Docker 데몬을 사용하지 않습니다. Linux와 rootless Docker 설정이 필요합니다. 실패한 실행의 상태는 조사를 위해 보존하며, 성공한 실행도 `KEEP=1 scripts/e2e-local.sh`로 남길 수 있습니다.
 
 ## 배포
 

@@ -23,7 +23,7 @@ use crate::core::secrets;
 use crate::core::store::Store;
 use crate::core::util;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::Duration;
 
@@ -410,6 +410,7 @@ struct Observed {
     volume: String,
     volume_exists: bool,
     volume_managed: bool,
+    volume_registered: bool,
     bind_address: String,
     port: PortChoice,
     /// Second published endpoint, for engines that have one.
@@ -418,6 +419,7 @@ struct Observed {
 
 async fn observe(
     x: &Executor,
+    target_id: &str,
     spec: &EngineSpec,
     image: &str,
     recorded: Option<&EngineInstance>,
@@ -445,11 +447,9 @@ async fn observe(
     };
     let volume_exists = docker::volume_exists(x, &volume).await?;
     let volume_managed = if volume_exists {
-        docker::volume_labels(x, &volume)
-            .await?
-            .get(docker::LABEL_MANAGED)
-            .map(|v| v == "true")
-            .unwrap_or(false)
+        let labels = docker::volume_labels(x, &volume).await?;
+        labels.get(docker::LABEL_MANAGED).map(String::as_str) == Some("true")
+            && labels.get(docker::LABEL_TARGET).map(String::as_str) == Some(target_id)
     } else {
         false
     };
@@ -487,6 +487,7 @@ async fn observe(
         running_image: status.image.clone(),
         volume_exists,
         volume_managed,
+        volume_registered: recorded.is_some(),
         port,
         console,
         container,
@@ -553,14 +554,18 @@ fn build_plan(o: &Observed) -> Plan {
             StepKind::Reuse,
             format!("볼륨 {} 재사용", o.volume),
             if o.volume_managed {
-                "기존 데이터를 그대로 사용합니다".to_string()
+                if o.volume_registered {
+                    "기존 데이터를 그대로 사용합니다".to_string()
+                } else {
+                    "등록되지 않은 볼륨입니다".to_string()
+                }
             } else {
-                "관리 label이 없는 볼륨입니다".to_string()
+                "관리 label 또는 Target이 일치하지 않는 볼륨입니다".to_string()
             },
         );
-        if !o.volume_managed {
+        if !o.volume_registered || !o.volume_managed {
             plan = plan.warn(format!(
-                "볼륨 `{}`에는 관리 label이 없습니다. local-infra는 이 볼륨을 마운트하지 않습니다.",
+                "볼륨 `{}`은(는) 등록되지 않았거나 관리 label 또는 Target이 일치하지 않습니다. local-infra는 이 볼륨을 마운트하지 않습니다.",
                 o.volume
             ));
         }
@@ -645,7 +650,7 @@ pub async fn plan_ensure(ctx: &Ctx, target: &Target, spec: &EngineSpec) -> Resul
         .store
         .find_engine(&target.id, spec.engine, &spec.major_version)?;
     let image = resolve_image(&ctx.config, spec);
-    let observed = observe(&x, spec, &image, recorded.as_ref()).await?;
+    let observed = observe(&x, &target.id, spec, &image, recorded.as_ref()).await?;
     Ok(build_plan(&observed))
 }
 
@@ -700,7 +705,7 @@ pub async fn ensure(
         .store
         .find_engine(&target.id, spec.engine, &spec.major_version)?;
     let image = resolve_image(&ctx.config, spec);
-    let observed = observe(&x, spec, &image, recorded.as_ref()).await?;
+    let observed = observe(&x, &target.id, spec, &image, recorded.as_ref()).await?;
     let plan = build_plan(&observed);
     for warning in &plan.warnings {
         reporter.log(warning);
@@ -759,9 +764,19 @@ async fn ensure_inner(
     cancel: &Cancel,
     activity: &mut Activity<'_>,
 ) -> Result<EngineInstance> {
+    if o.volume_exists && (recorded.is_none() || !o.volume_managed) {
+        return Err(Error::Refused(format!(
+            "볼륨 `{}`은(는) 이 엔진에 등록되지 않았거나 Target이 일치하지 않습니다. 이 볼륨을 마운트하지 않습니다.",
+            o.volume
+        )));
+    }
+    if o.volume_exists {
+        docker::require_owned_volume(x, &o.volume, &target.id).await?;
+    }
+
     // ---- reuse -----------------------------------------------------------
     if let Some(engine) = recorded.as_ref().filter(|_| o.container_exists) {
-        docker::require_managed(x, &engine.container_name).await?;
+        docker::require_owned_container(x, &engine.container_name, &target.id).await?;
         let total = 2;
         cancel.check()?;
         reporter.step(
@@ -789,12 +804,6 @@ async fn ensure_inner(
     }
 
     // ---- create or recreate ---------------------------------------------
-    if o.volume_exists && !o.volume_managed {
-        return Err(Error::Refused(format!(
-            "볼륨 `{}`은(는) local-infra가 생성하지 않았습니다. 이 볼륨을 마운트하지 않습니다.",
-            o.volume
-        )));
-    }
 
     let credential_ref = recorded
         .as_ref()
@@ -874,22 +883,66 @@ async fn ensure_inner(
         &mut created_row,
     )
     .await;
-    if outcome.is_err() {
-        if created_container {
-            let _ = docker::remove_container(x, &engine.container_name, true).await;
+    match outcome {
+        Ok(engine) => Ok(engine),
+        Err(error) => {
+            let mut rollback_error = None;
+            if created_container {
+                if let Err(err) = docker::remove_container(x, &engine.container_name, true).await {
+                    rollback_error = Some(err);
+                }
+            }
+            if created_volume && rollback_error.is_none() {
+                if let Err(err) =
+                    docker::remove_volume(x, &engine.volume_name, &engine.target_id).await
+                {
+                    rollback_error = Some(err);
+                }
+            }
+            let mut secret_deleted = false;
+            if created_secret && rollback_error.is_none() {
+                match ctx.secrets.delete(&credential_ref) {
+                    Ok(()) => secret_deleted = true,
+                    Err(err) => rollback_error = Some(err),
+                }
+            }
+            if created_row && rollback_error.is_none() {
+                if let Err(err) = ctx.store.delete_engine(&engine.id) {
+                    rollback_error = Some(if secret_deleted {
+                        match ctx.secrets.set(&credential_ref, &password) {
+                            Ok(()) => err,
+                            Err(restore_error) => Error::failed(
+                                "롤백 중 자격증명을 복원하지 못했습니다",
+                                format!(
+                                    "{}; {}",
+                                    err.as_diagnostic().what,
+                                    restore_error.as_diagnostic().what
+                                ),
+                                "비밀 저장소 상태를 확인하고 자격증명을 복구하세요.",
+                            ),
+                        }
+                    } else {
+                        err
+                    });
+                }
+            }
+            if let Some(rollback_error) = rollback_error {
+                let original = error.as_diagnostic();
+                let rollback = rollback_error.as_diagnostic();
+                activity.step(format!("롤백 실패: {}", rollback.what));
+                return Err(Error::failed(
+                    original.what,
+                    format!(
+                        "{}; 롤백 실패: {} ({})",
+                        original.cause, rollback.what, rollback.cause
+                    ),
+                    "남은 리소스와 등록 정보를 확인한 뒤 다시 시도하세요.",
+                ));
+            }
+            activity.step("생성 중 실패해 새로 만든 리소스를 되돌렸습니다");
+            Err(error)
         }
-        if created_volume {
-            let _ = docker::remove_volume(x, &engine.volume_name).await;
-        }
-        if created_row {
-            let _ = ctx.store.delete_engine(&engine.id);
-        }
-        if created_secret {
-            let _ = ctx.secrets.delete(&credential_ref);
-        }
-        activity.step("생성 중 실패해 새로 만든 리소스를 되돌렸습니다");
     }
-    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -931,6 +984,7 @@ async fn create_engine_resources(
         )
         .await?;
         *created_volume = true;
+        docker::require_owned_volume(x, &o.volume, &target.id).await?;
         activity.step(format!("볼륨 `{}` 생성", o.volume));
         reporter.step_done(step);
     }
@@ -1228,8 +1282,24 @@ async fn plan_remove_with(
     e: &EngineInstance,
     remove_volume: bool,
 ) -> Result<Plan> {
-    let databases = store.list_databases_for_engine(&e.id)?;
-    let names: Vec<String> = databases.iter().map(|d| d.database_name.clone()).collect();
+    let (kind, names): (&str, Vec<String>) = match e.engine {
+        EngineKind::Postgres => (
+            "DB",
+            store
+                .list_databases_for_engine(&e.id)?
+                .into_iter()
+                .map(|d| d.database_name)
+                .collect(),
+        ),
+        EngineKind::Minio => (
+            "버킷",
+            store
+                .list_buckets_for_engine(&e.id)?
+                .into_iter()
+                .map(|b| b.bucket_name)
+                .collect(),
+        ),
+    };
     let listed = if names.is_empty() {
         "없음".to_string()
     } else {
@@ -1253,7 +1323,7 @@ async fn plan_remove_with(
         plan.step_detailed(
             StepKind::Destroy,
             format!("컨테이너 {} 삭제", e.container_name),
-            format!("영향 받는 DB {}개: {}", names.len(), listed),
+            format!("영향 받는 {kind} {}개: {}", names.len(), listed),
         )
     } else {
         plan.step_detailed(
@@ -1263,7 +1333,7 @@ async fn plan_remove_with(
         )
     };
     plan = plan.warn(format!(
-        "이 엔진의 DB {}개가 모두 중단됩니다: {}",
+        "이 엔진의 {kind} {}개가 모두 중단됩니다: {}",
         names.len(),
         listed
     ));
@@ -1288,12 +1358,12 @@ async fn plan_remove_with(
                 StepKind::Destroy,
                 "엔진 등록 정보 삭제",
                 format!(
-                    "DB 메타데이터 {}건과 저장된 비밀번호를 함께 제거합니다",
+                    "{kind} 메타데이터 {}건과 저장된 비밀번호를 함께 제거합니다",
                     names.len()
                 ),
             )
             .warn(format!(
-                "{}개 DB의 모든 데이터가 영구 삭제됩니다: {}",
+                "{}개 {kind}의 모든 데이터가 영구 삭제됩니다: {}",
                 names.len(),
                 listed
             ))
@@ -1320,7 +1390,12 @@ pub async fn remove(
 ) -> Result<()> {
     ctx.require_write_lock()?;
     let x = executor_for(ctx, e)?;
-    let databases = ctx.store.list_databases_for_engine(&e.id)?;
+    let resource_count = if remove_volume {
+        ctx.store.list_databases_for_engine(&e.id)?.len()
+            + ctx.store.list_buckets_for_engine(&e.id)?.len()
+    } else {
+        0
+    };
 
     let mut activity = Activity::start(
         &ctx.store,
@@ -1341,7 +1416,7 @@ pub async fn remove(
         &x,
         e,
         remove_volume,
-        &databases,
+        resource_count,
         reporter,
         &mut activity,
     )
@@ -1355,18 +1430,31 @@ async fn remove_inner(
     x: &Executor,
     e: &EngineInstance,
     remove_volume: bool,
-    databases: &[crate::core::model::ManagedDatabase],
+    resource_count: usize,
     reporter: &Reporter,
     activity: &mut Activity<'_>,
 ) -> Result<()> {
+    let container_exists = docker::container_status(x, &e.container_name).await?.exists;
+    let volume_exists = if remove_volume {
+        docker::volume_exists(x, &e.volume_name).await?
+    } else {
+        false
+    };
+    if container_exists {
+        docker::require_owned_container(x, &e.container_name, &e.target_id).await?;
+    }
+    if volume_exists {
+        docker::require_owned_volume(x, &e.volume_name, &e.target_id).await?;
+    }
+
     crate::core::tunnel::stop_for_engine(ctx, &e.id).await?;
     activity.step("관련 SSH 터널을 정리했습니다");
     let total = if remove_volume { 3 } else { 1 };
 
-    if docker::container_status(x, &e.container_name).await?.exists {
+    if container_exists {
         reporter.step(1, total, format!("컨테이너 {} 삭제", e.container_name));
-        // Re-reads the live labels: never touch a container we did not create.
-        docker::require_managed(x, &e.container_name).await?;
+        // Re-read ownership immediately before the destructive operation.
+        docker::require_owned_container(x, &e.container_name, &e.target_id).await?;
         let _ = docker::stop_container(x, &e.container_name).await;
         docker::remove_container(x, &e.container_name, true).await?;
         activity.step(format!("컨테이너 `{}` 삭제", e.container_name));
@@ -1383,8 +1471,8 @@ async fn remove_inner(
     }
 
     reporter.step(2, total, format!("볼륨 {} 삭제", e.volume_name));
-    if docker::volume_exists(x, &e.volume_name).await? {
-        docker::remove_volume(x, &e.volume_name).await?;
+    if volume_exists {
+        docker::remove_volume(x, &e.volume_name, &e.target_id).await?;
         activity.step(format!("볼륨 `{}` 삭제", e.volume_name));
     } else {
         activity.step(format!("볼륨 `{}`은(는) 이미 없습니다", e.volume_name));
@@ -1394,8 +1482,7 @@ async fn remove_inner(
     reporter.step(3, total, "등록 정보 삭제");
     forget_engine_rows(ctx, e)?;
     activity.step(format!(
-        "등록 정보와 DB 메타데이터 {}건 삭제",
-        databases.len()
+        "엔진 등록과 관련 리소스 메타데이터 {resource_count}건 삭제"
     ));
     reporter.step_done(3);
     Ok(())
@@ -1483,18 +1570,20 @@ async fn recover_admin_password_from(
 pub fn forget_engine_rows(ctx: &Ctx, e: &EngineInstance) -> Result<()> {
     let databases = ctx.store.list_databases_for_engine(&e.id)?;
     let buckets = ctx.store.list_buckets_for_engine(&e.id)?;
-    for db in &databases {
-        let _ = ctx.secrets.delete(&db.credential_ref);
-        let _ = ctx.store.delete_tunnels_for_resource(&db.id);
-        let _ = ctx.store.delete_backups_for_resource(&db.id);
+    ctx.store.delete_engine_with_metadata(&e.id)?;
+    let references: Vec<&str> = databases
+        .iter()
+        .map(|db| db.credential_ref.as_str())
+        .chain(buckets.iter().map(|bucket| bucket.credential_ref.as_str()))
+        .chain(std::iter::once(e.credential_ref.as_str()))
+        .collect();
+    if let Err(error) = ctx.secrets.delete_many(&references) {
+        return Err(Error::failed(
+            "등록 정보는 삭제했지만 자격증명을 삭제하지 못했습니다",
+            format!("{}: {}", references.join(", "), error.as_diagnostic().what),
+            "비밀 저장소 상태를 확인하고 남은 자격증명을 정리하세요.",
+        ));
     }
-    for bucket in &buckets {
-        let _ = ctx.secrets.delete(&bucket.credential_ref);
-        let _ = ctx.store.delete_tunnels_for_resource(&bucket.id);
-        let _ = ctx.store.delete_backups_for_resource(&bucket.id);
-    }
-    let _ = ctx.secrets.delete(&e.credential_ref);
-    ctx.store.delete_engine(&e.id)?;
     Ok(())
 }
 
@@ -1557,64 +1646,222 @@ pub struct ResetReport {
     pub targets_removed: usize,
 }
 
-/// Destroy every managed engine (container + volume) and wipe registration.
-/// Targets are forgotten last so the next TUI launch starts empty.
-pub async fn reset_all(ctx: &Ctx, reporter: &Reporter) -> Result<ResetReport> {
-    ctx.require_write_lock()?;
-    let engines = ctx.store.list_engines()?;
-    let n = engines.len();
-    let mut executors: Vec<Executor> = Vec::new();
-    for engine in &engines {
-        if let Ok(Some(t)) = ctx.store.find_target(&engine.target_id) {
-            if let Ok(x) = ctx.executor(&t) {
-                executors.push(x);
-            }
-        }
-        reporter.step(
-            n.max(1),
-            n.max(1),
-            format!("{} 삭제", engine.container_name),
-        );
-        let _ = remove(ctx, engine, true, reporter).await;
-        reporter.step_done(n.max(1));
-    }
-    executors.push(Executor::Local {
-        docker: "docker".into(),
-    });
-    for leftover in ctx.store.list_engines()? {
-        let _ = forget_engine_rows(ctx, &leftover);
-    }
-    for x in &executors {
-        sweep_managed_docker(x).await;
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResetEngine {
+    engine: EngineInstance,
+    databases: Vec<crate::core::model::ManagedDatabase>,
+    buckets: Vec<crate::core::model::ManagedBucket>,
+}
+
+/// The exact registrations and consequences shown before a reset is confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetSelection {
+    pub plan: Plan,
+    targets: Vec<Target>,
+    engines: Vec<ResetEngine>,
+}
+
+pub fn prepare_reset(ctx: &Ctx) -> Result<ResetSelection> {
     let targets = ctx.store.list_targets()?;
-    let targets_removed = targets.len();
-    for t in &targets {
-        let _ = ctx.store.delete_target(&t.id);
+    let mut plan = Plan::new("확인한 등록 리소스를 초기화합니다");
+    let mut engines = Vec::new();
+    for engine in ctx.store.list_engines()? {
+        let databases = ctx.store.list_databases_for_engine(&engine.id)?;
+        let buckets = ctx.store.list_buckets_for_engine(&engine.id)?;
+        let names = databases
+            .iter()
+            .map(|db| format!("DB {}", db.database_name))
+            .chain(
+                buckets
+                    .iter()
+                    .map(|bucket| format!("버킷 {}", bucket.bucket_name)),
+            )
+            .collect::<Vec<_>>();
+        let target = targets
+            .iter()
+            .find(|target| target.id == engine.target_id)
+            .map(|target| target.display_name.as_str())
+            .unwrap_or(&engine.target_id);
+        plan = plan.step_detailed(
+            StepKind::Destroy,
+            format!(
+                "{target}: 컨테이너 {} 및 볼륨 {}",
+                engine.container_name, engine.volume_name
+            ),
+            if names.is_empty() {
+                "등록된 DB와 버킷 없음".into()
+            } else {
+                names.join(", ")
+            },
+        );
+        engines.push(ResetEngine {
+            engine,
+            databases,
+            buckets,
+        });
     }
-    Ok(ResetReport {
-        engines_removed: n,
-        targets_removed,
+    if engines.is_empty() {
+        plan = plan.step(StepKind::Verify, "등록된 엔진 없음");
+    }
+    for target in &targets {
+        plan = plan.step(
+            StepKind::Destroy,
+            format!("Target {} 등록 삭제", target.display_name),
+        );
+    }
+    plan = plan
+        .warn("표시된 엔진의 데이터와 자격증명이 영구 삭제됩니다.")
+        .warn("표시된 DB와 버킷의 터널 및 백업 기록도 삭제합니다. 백업 파일은 유지됩니다.")
+        .warn("등록되지 않은 컨테이너와 볼륨은 삭제하지 않습니다.");
+    Ok(ResetSelection {
+        plan,
+        targets,
+        engines,
     })
 }
 
-async fn sweep_managed_docker(x: &Executor) {
-    if let Ok(names) = docker::list_managed_container_names(x).await {
-        for name in names {
-            let _ = docker::stop_container(x, &name).await;
-            let _ = docker::remove_container(x, &name, true).await;
-        }
+async fn reset_engine(
+    ctx: &Ctx,
+    selected: &ResetEngine,
+    target: &Target,
+    reporter: &Reporter,
+) -> Result<()> {
+    let engine = &selected.engine;
+    if ctx.store.find_target(&target.id)?.as_ref() != Some(target)
+        || ctx.store.get_engine(&engine.id)? != *engine
+        || ctx.store.list_databases_for_engine(&engine.id)? != selected.databases
+        || ctx.store.list_buckets_for_engine(&engine.id)? != selected.buckets
+    {
+        return Err(Error::Conflict(format!(
+            "`{}`의 등록 정보가 확인 후 변경되었습니다. 다시 확인하세요.",
+            engine.container_name
+        )));
     }
-    if let Ok(volumes) = docker::list_volume_names(x).await {
-        for name in volumes {
-            let Ok(labels) = docker::volume_labels(x, &name).await else {
-                continue;
-            };
-            if labels.get(docker::LABEL_MANAGED).map(String::as_str) == Some("true") {
-                let _ = docker::remove_volume(x, &name).await;
+    remove(ctx, engine, true, reporter).await
+}
+
+/// Remove only the registrations in the confirmed selection.
+pub async fn reset_all(
+    ctx: &Ctx,
+    selection: &ResetSelection,
+    reporter: &Reporter,
+) -> Result<ResetReport> {
+    ctx.require_write_lock()?;
+    let mut activity = Activity::start(
+        &ctx.store,
+        ctx.origin,
+        "system",
+        "reset",
+        "등록 리소스 초기화",
+    )?;
+    let result = reset_all_inner(ctx, selection, reporter, &mut activity).await;
+    activity.finish(&result);
+    result
+}
+
+async fn reset_all_inner(
+    ctx: &Ctx,
+    selection: &ResetSelection,
+    reporter: &Reporter,
+    activity: &mut Activity<'_>,
+) -> Result<ResetReport> {
+    let mut failures = Vec::new();
+    let mut failed_targets = BTreeSet::new();
+    let mut engines_removed = 0;
+    let total = selection.engines.len();
+    for (index, selected) in selection.engines.iter().enumerate() {
+        let engine = &selected.engine;
+        reporter.step(index + 1, total, format!("{} 삭제", engine.container_name));
+        let result = match selection
+            .targets
+            .iter()
+            .find(|target| target.id == engine.target_id)
+        {
+            Some(target) => reset_engine(ctx, selected, target, reporter).await,
+            None => Err(Error::NotFound(format!(
+                "엔진 `{}`의 Target이 없습니다.",
+                engine.container_name
+            ))),
+        };
+        match result {
+            Ok(()) => {
+                engines_removed += 1;
+                reporter.step_done(index + 1);
+                activity.step(format!("{} 삭제", engine.container_name));
+            }
+            Err(error) => {
+                failed_targets.insert(engine.target_id.as_str());
+                let diagnostic = error.as_diagnostic();
+                let message = format!(
+                    "{}: {} ({}){}",
+                    engine.container_name,
+                    diagnostic.what,
+                    diagnostic.cause,
+                    diagnostic
+                        .output
+                        .map(|output| format!(": {output}"))
+                        .unwrap_or_default()
+                );
+                reporter.log(&message);
+                activity.step(&message);
+                failures.push(message);
             }
         }
     }
+    let mut targets_removed = 0;
+    for target in &selection.targets {
+        let result = (|| -> Result<()> {
+            if failed_targets.contains(target.id.as_str()) {
+                return Err(Error::Refused(format!(
+                    "Target `{}`의 엔진 삭제가 실패해 등록을 유지합니다.",
+                    target.display_name
+                )));
+            }
+            if ctx.store.find_target(&target.id)?.as_ref() != Some(target) {
+                return Err(Error::Conflict(format!(
+                    "Target `{}`이(가) 확인 후 변경되었습니다.",
+                    target.display_name
+                )));
+            }
+            if !ctx.store.list_engines_for_target(&target.id)?.is_empty() {
+                return Err(Error::Refused(format!(
+                    "Target `{}`에 삭제하지 않은 엔진이 남아 있습니다.",
+                    target.display_name
+                )));
+            }
+            ctx.store.delete_target(&target.id)
+        })();
+        match result {
+            Ok(()) => {
+                targets_removed += 1;
+                activity.step(format!("Target {} 삭제", target.display_name));
+            }
+            Err(error) => {
+                let message = format!(
+                    "Target {}: {}",
+                    target.display_name,
+                    error.as_diagnostic().what
+                );
+                reporter.log(&message);
+                activity.step(&message);
+                failures.push(message);
+            }
+        }
+    }
+    if !failures.is_empty() {
+        return Err(Error::failed(
+            "초기화를 완료하지 못했습니다",
+            format!(
+                "엔진 {engines_removed}개, Target {targets_removed}개 삭제. {}",
+                failures.join("; ")
+            ),
+            "실패한 리소스와 연결 상태를 확인한 뒤 다시 시도하세요.",
+        ));
+    }
+    Ok(ResetReport {
+        engines_removed,
+        targets_removed,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1637,10 +1884,47 @@ mod tests {
         assert!(!port_conflict(&Error::Usage("bad".into())));
     }
 
-    /// Every docker call fails → nothing exists on the target.
-    fn empty_target() -> Executor {
-        Executor::Local {
-            docker: "false".into(),
+    struct EmptyTarget {
+        _dir: tempfile::TempDir,
+        executor: Executor,
+    }
+
+    impl std::ops::Deref for EmptyTarget {
+        type Target = Executor;
+
+        fn deref(&self) -> &Self::Target {
+            &self.executor
+        }
+    }
+
+    /// An empty target returns Docker's explicit not-found responses.
+    fn empty_target() -> EmptyTarget {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docker");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+for last in "$@"; do :; done
+case "$1 $2" in
+  "inspect --type") echo "Error: No such object: $last" >&2; exit 1 ;;
+  "volume inspect") echo "Error response from daemon: get $last: no such volume" >&2; exit 1 ;;
+  "image inspect") echo "Error: No such image: $last" >&2; exit 1 ;;
+  "ps --all") exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        EmptyTarget {
+            executor: Executor::Local {
+                docker: path.display().to_string(),
+            },
+            _dir: dir,
         }
     }
 
@@ -1778,7 +2062,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_target_plans_everything_as_new() {
         let spec = spec_on(free_port());
-        let observed = observe(&empty_target(), &spec, "postgres:17", None)
+        let observed = observe(&empty_target(), "t-local", &spec, "postgres:17", None)
             .await
             .unwrap();
         let plan = build_plan(&observed);
@@ -1804,7 +2088,7 @@ mod tests {
     #[tokio::test]
     async fn an_existing_engine_is_planned_as_reuse() {
         let spec = spec_on(free_port());
-        let observed = observe(&populated_target(), &spec, "postgres:17", None)
+        let observed = observe(&populated_target(), "t-local", &spec, "postgres:17", None)
             .await
             .unwrap();
         let plan = build_plan(&observed);
@@ -1838,9 +2122,15 @@ mod tests {
         assert!(note.contains("다른 로컬 프로세스"), "{note}");
 
         let plan = build_plan(
-            &observe(&empty_target(), &spec_on(busy), "postgres:17", None)
-                .await
-                .unwrap(),
+            &observe(
+                &empty_target(),
+                "t-local",
+                &spec_on(busy),
+                "postgres:17",
+                None,
+            )
+            .await
+            .unwrap(),
         );
         assert!(
             plan.warnings.iter().any(|w| w.contains("대체")),
@@ -1872,7 +2162,7 @@ mod tests {
             ..EngineSpec::postgres("17")
         };
         let plan = build_plan(
-            &observe(&empty_target(), &spec, "postgres:17", None)
+            &observe(&empty_target(), "t-local", &spec, "postgres:17", None)
                 .await
                 .unwrap(),
         );
@@ -1888,6 +2178,7 @@ mod tests {
         // `true` answers every inspect successfully but reports no labels.
         let observed = observe(
             &populated_target(),
+            "t-local",
             &EngineSpec::postgres("17"),
             "postgres:17",
             None,
@@ -2158,5 +2449,454 @@ esac
             },
             Err(Error::Conflict(_))
         ));
+    }
+
+    #[cfg(unix)]
+    fn fake_docker(dir: &std::path::Path, script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("docker");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path.display().to_string()
+    }
+
+    #[cfg(unix)]
+    const OWNED_DOCKER: &str = r#"
+printf '%s\n' "$*" >> "$0.log"
+if [ "$1" = volume ] && [ "$2" = rm ] && [ -f "$0.fail_volume" ]; then
+  echo 'volume is in use' >&2
+  exit 1
+fi
+case "$*" in
+  *State.Status*) printf 'running\tnone\tpostgres:17\t2026-01-01T00:00:00Z\n' ;;
+  *Config.Labels*) printf 'local-infra.managed=true\nlocal-infra.target-id=t-local\n' ;;
+  "volume inspect --format "*)
+    if [ -f "$0.other_target" ]; then
+      printf 'local-infra.managed=true\nlocal-infra.target-id=other\n'
+    else
+      printf 'local-infra.managed=true\nlocal-infra.target-id=t-local\n'
+    fi ;;
+  "volume inspect "*) echo '[]' ;;
+  "stop "*) : ;;
+  "rm --force "*) : ;;
+  "volume rm "*) : ;;
+  "ps --all "*) echo linf-orphan ;;
+  "volume ls "*) echo linf-orphan-data ;;
+  *) echo "unexpected docker command" >&2; exit 1 ;;
+esac
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_preserves_rows_and_secrets_when_either_inspect_fails() {
+        for container_missing in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = Ctx::test(dir.path()).unwrap();
+            let script = if container_missing {
+                r#"
+for last in "$@"; do :; done
+if [ "$1" = inspect ]; then
+  echo "Error: No such object: $last" >&2
+else
+  echo 'permission denied' >&2
+fi
+exit 1
+"#
+            } else {
+                "echo 'permission denied' >&2; exit 1"
+            };
+            let mut target = target();
+            target.docker_command = fake_docker(dir.path(), script);
+            ctx.store.insert_target(&target).unwrap();
+            let engine = engine_row(&target.id, 5432);
+            let database = database_row(&engine.id, "example");
+            ctx.store.insert_engine(&engine).unwrap();
+            ctx.store.insert_database(&database).unwrap();
+            ctx.secrets
+                .set(&engine.credential_ref, "engine-secret")
+                .unwrap();
+            ctx.secrets
+                .set(&database.credential_ref, "database-secret")
+                .unwrap();
+
+            assert!(reconcile(&ctx).await.unwrap().is_empty());
+            assert_eq!(ctx.store.get_engine(&engine.id).unwrap().id, engine.id);
+            assert_eq!(
+                ctx.store
+                    .list_databases_for_engine(&engine.id)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                ctx.secrets.get(&engine.credential_ref).unwrap().as_deref(),
+                Some("engine-secret")
+            );
+            assert_eq!(
+                ctx.secrets
+                    .get(&database.credential_ref)
+                    .unwrap()
+                    .as_deref(),
+                Some("database-secret")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_reports_volume_failure_and_keeps_registration_and_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::test(dir.path()).unwrap();
+        let mut target = target();
+        target.docker_command = fake_docker(dir.path(), OWNED_DOCKER);
+        std::fs::write(dir.path().join("docker.fail_volume"), "").unwrap();
+        ctx.store.insert_target(&target).unwrap();
+        let engine = engine_row(&target.id, 5432);
+        let database = database_row(&engine.id, "example");
+        ctx.store.insert_engine(&engine).unwrap();
+        ctx.store.insert_database(&database).unwrap();
+        ctx.secrets
+            .set(&engine.credential_ref, "engine-secret")
+            .unwrap();
+        ctx.secrets
+            .set(&database.credential_ref, "database-secret")
+            .unwrap();
+        let selection = prepare_reset(&ctx).unwrap();
+
+        let error = reset_all(&ctx, &selection, &Reporter::silent())
+            .await
+            .unwrap_err();
+        assert!(error.as_diagnostic().cause.contains("volume is in use"));
+        assert!(ctx.store.find_target(&target.id).unwrap().is_some());
+        assert_eq!(ctx.store.get_engine(&engine.id).unwrap().id, engine.id);
+        assert_eq!(
+            ctx.store
+                .list_databases_for_engine(&engine.id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ctx.secrets.get(&engine.credential_ref).unwrap().as_deref(),
+            Some("engine-secret")
+        );
+        assert_eq!(
+            ctx.secrets
+                .get(&database.credential_ref)
+                .unwrap()
+                .as_deref(),
+            Some("database-secret")
+        );
+        let activities = ctx.store.list_activity(10).unwrap();
+        assert!(activities.iter().any(|a| a.action == "reset"
+            && a.status == crate::core::model::ActivityStatus::Failed
+            && a.steps.iter().any(|step| step.contains("volume is in use"))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_does_not_sweep_unregistered_resources_or_new_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::test(dir.path()).unwrap();
+        let mut target = target();
+        target.docker_command = fake_docker(dir.path(), OWNED_DOCKER);
+        ctx.store.insert_target(&target).unwrap();
+        let engine = engine_row(&target.id, 5432);
+        ctx.store.insert_engine(&engine).unwrap();
+        let selection = prepare_reset(&ctx).unwrap();
+
+        let mut other = target.clone();
+        other.id = "t-new".into();
+        other.display_name = "new".into();
+        ctx.store.insert_target(&other).unwrap();
+        let new_engine = engine_row(&other.id, 5433);
+        ctx.store.insert_engine(&new_engine).unwrap();
+        ctx.secrets
+            .set(&new_engine.credential_ref, "new-secret")
+            .unwrap();
+
+        let report = reset_all(&ctx, &selection, &Reporter::silent())
+            .await
+            .unwrap();
+        assert_eq!(report.engines_removed, 1);
+        assert_eq!(report.targets_removed, 1);
+        assert!(ctx.store.find_target(&other.id).unwrap().is_some());
+        assert_eq!(
+            ctx.store.get_engine(&new_engine.id).unwrap().id,
+            new_engine.id
+        );
+        assert_eq!(
+            ctx.secrets
+                .get(&new_engine.credential_ref)
+                .unwrap()
+                .as_deref(),
+            Some("new-secret")
+        );
+        let log = std::fs::read_to_string(dir.path().join("docker.log")).unwrap();
+        assert!(!log.contains("linf-orphan"), "{log}");
+        assert!(!log.contains("ps --all"), "{log}");
+        assert!(!log.contains("volume ls"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_refuses_new_resources_added_after_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::test(dir.path()).unwrap();
+        let mut target = target();
+        target.docker_command = fake_docker(dir.path(), OWNED_DOCKER);
+        ctx.store.insert_target(&target).unwrap();
+        let engine = engine_row(&target.id, 5432);
+        ctx.store.insert_engine(&engine).unwrap();
+        let selection = prepare_reset(&ctx).unwrap();
+        let database = database_row(&engine.id, "new");
+        ctx.store.insert_database(&database).unwrap();
+        ctx.secrets
+            .set(&database.credential_ref, "new-secret")
+            .unwrap();
+
+        assert!(reset_all(&ctx, &selection, &Reporter::silent())
+            .await
+            .is_err());
+        assert!(!dir.path().join("docker.log").exists());
+        assert!(ctx.store.find_target(&target.id).unwrap().is_some());
+        assert_eq!(ctx.store.get_engine(&engine.id).unwrap().id, engine.id);
+        assert_eq!(
+            ctx.secrets
+                .get(&database.credential_ref)
+                .unwrap()
+                .as_deref(),
+            Some("new-secret")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removal_refuses_a_volume_owned_by_a_different_target_before_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::test(dir.path()).unwrap();
+        std::fs::write(dir.path().join("docker.other_target"), "").unwrap();
+        let mut target = target();
+        target.docker_command = fake_docker(dir.path(), OWNED_DOCKER);
+        ctx.store.insert_target(&target).unwrap();
+        let engine = engine_row(&target.id, 5432);
+        ctx.store.insert_engine(&engine).unwrap();
+        ctx.secrets
+            .set(&engine.credential_ref, "engine-secret")
+            .unwrap();
+
+        assert!(matches!(
+            remove(&ctx, &engine, true, &Reporter::silent()).await,
+            Err(Error::Refused(_))
+        ));
+        assert_eq!(ctx.store.get_engine(&engine.id).unwrap().id, engine.id);
+        assert_eq!(
+            ctx.secrets.get(&engine.credential_ref).unwrap().as_deref(),
+            Some("engine-secret")
+        );
+        let log = std::fs::read_to_string(dir.path().join("docker.log")).unwrap();
+        assert!(
+            !log.lines()
+                .any(|line| line.starts_with("stop ") || line.starts_with("rm ")),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn minio_removal_plan_lists_buckets_and_permanent_loss() {
+        let store = Store::open_in_memory().unwrap();
+        let target = target();
+        store.insert_target(&target).unwrap();
+        let engine = minio_row(&target.id, 9000, 9001);
+        store.insert_engine(&engine).unwrap();
+        for name in ["alpha-assets", "beta-assets"] {
+            store
+                .insert_bucket(&crate::core::model::ManagedBucket {
+                    id: util::new_id(),
+                    engine_instance_id: engine.id.clone(),
+                    project_name: name.into(),
+                    bucket_name: name.into(),
+                    access_key: format!("{name}-access"),
+                    credential_ref: format!("bucket-{name}"),
+                    preferred_local_tunnel_port: None,
+                    created_at: util::now(),
+                    last_connection_test_at: None,
+                    last_backup_at: None,
+                })
+                .unwrap();
+        }
+        let keep = plan_remove_with(&store, &populated_target(), &engine, false)
+            .await
+            .unwrap()
+            .render();
+        assert!(keep.contains("버킷 2개가 모두 중단됩니다"), "{keep}");
+        assert!(keep.contains("alpha-assets, beta-assets"), "{keep}");
+        assert!(!keep.contains("영구 삭제"), "{keep}");
+        let delete = plan_remove_with(&store, &populated_target(), &engine, true)
+            .await
+            .unwrap()
+            .render();
+        assert!(
+            delete.contains("2개 버킷의 모든 데이터가 영구 삭제됩니다"),
+            "{delete}"
+        );
+        assert!(delete.contains("alpha-assets, beta-assets"), "{delete}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_does_not_adopt_an_unregistered_managed_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::test(dir.path()).unwrap();
+        let script = r#"
+printf '%s\n' "$*" >> "$0.log"
+for last in "$@"; do :; done
+case "$1 $2" in
+  "version --format") echo '29|29' ;;
+  "inspect --type") echo "Error: No such object: $last" >&2; exit 1 ;;
+  "volume inspect")
+    if [ "$3" = "--format" ]; then
+      printf 'local-infra.managed=true\nlocal-infra.target-id=t-local\n'
+    else
+      echo '[]'
+    fi ;;
+  "ps --all"|"image inspect") : ;;
+  *) echo "unexpected docker command" >&2; exit 1 ;;
+esac
+"#;
+        let mut target = target();
+        target.docker_command = fake_docker(dir.path(), script);
+        ctx.store.insert_target(&target).unwrap();
+
+        let result = ensure(
+            &ctx,
+            &target,
+            &spec_on(free_port()),
+            &Reporter::silent(),
+            &Cancel::default(),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Refused(_))));
+        assert!(ctx.store.list_engines().unwrap().is_empty());
+        let log = std::fs::read_to_string(dir.path().join("docker.log")).unwrap();
+        assert!(
+            !log.lines()
+                .any(|line| line.starts_with("run ") || line.starts_with("volume rm ")),
+            "{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_creation_cleanup_preserves_engine_and_password_when_inspect_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::test(dir.path()).unwrap();
+        let script = r#"
+for last in "$@"; do :; done
+case "$1 $2" in
+  "version --format") echo '29|29' ;;
+  "inspect --type")
+    if [ -f "$0.running" ]; then
+      echo 'permission denied' >&2
+    else
+      echo "Error: No such object: $last" >&2
+    fi
+    exit 1 ;;
+  "volume inspect")
+    if [ "$3" = "--format" ]; then
+      printf 'local-infra.managed=true\nlocal-infra.target-id=t-local\n'
+    elif [ -f "$0.volume" ]; then
+      echo '[]'
+    else
+      echo "Error response from daemon: get $last: no such volume" >&2
+      exit 1
+    fi ;;
+  "volume create") touch "$0.volume"; echo created ;;
+  "ps --all"|"image inspect") : ;;
+  "run --detach") touch "$0.running"; echo container-id ;;
+  *) echo "unexpected docker command" >&2; exit 1 ;;
+esac
+"#;
+        let mut target = target();
+        target.docker_command = fake_docker(dir.path(), script);
+        ctx.store.insert_target(&target).unwrap();
+
+        let error = ensure(
+            &ctx,
+            &target,
+            &spec_on(free_port()),
+            &Reporter::silent(),
+            &Cancel::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.as_diagnostic().cause.contains("롤백 실패"));
+        let engines = ctx.store.list_engines().unwrap();
+        assert_eq!(engines.len(), 1);
+        assert!(ctx
+            .secrets
+            .get(&engines[0].credential_ref)
+            .unwrap()
+            .is_some());
+        assert!(dir.path().join("docker.volume").exists());
+        assert!(dir.path().join("docker.running").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_vault_failure_reports_error_and_preserves_all_credentials() {
+        use crate::core::config::SecretMode;
+        use crate::core::secrets::SecretStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault_dir = dir.path().join("vault");
+        std::fs::create_dir(&vault_dir).unwrap();
+        let mut ctx = Ctx::test(dir.path()).unwrap();
+        let (secrets, warning) = SecretStore::open_with_passphrase(
+            SecretMode::File,
+            &vault_dir,
+            Some("test-passphrase"),
+        );
+        assert!(warning.is_none());
+        ctx.secrets = secrets;
+        let mut target = target();
+        target.docker_command = fake_docker(dir.path(), OWNED_DOCKER);
+        ctx.store.insert_target(&target).unwrap();
+        let engine = engine_row(&target.id, 5432);
+        let database = database_row(&engine.id, "example");
+        ctx.store.insert_engine(&engine).unwrap();
+        ctx.store.insert_database(&database).unwrap();
+        ctx.secrets
+            .set(&engine.credential_ref, "engine-secret")
+            .unwrap();
+        ctx.secrets
+            .set(&database.credential_ref, "database-secret")
+            .unwrap();
+        let selection = prepare_reset(&ctx).unwrap();
+        let moved_vault = dir.path().join("moved-vault");
+        std::fs::rename(&vault_dir, &moved_vault).unwrap();
+
+        let error = reset_all(&ctx, &selection, &Reporter::silent())
+            .await
+            .unwrap_err();
+        assert!(error
+            .as_diagnostic()
+            .cause
+            .contains("자격증명을 삭제하지 못했습니다"));
+        assert!(ctx.store.find_target(&target.id).unwrap().is_some());
+        let (reopened, warning) = SecretStore::open_with_passphrase(
+            SecretMode::File,
+            &moved_vault,
+            Some("test-passphrase"),
+        );
+        assert!(warning.is_none());
+        assert_eq!(
+            reopened.get(&engine.credential_ref).unwrap().as_deref(),
+            Some("engine-secret")
+        );
+        assert_eq!(
+            reopened.get(&database.credential_ref).unwrap().as_deref(),
+            Some("database-secret")
+        );
     }
 }

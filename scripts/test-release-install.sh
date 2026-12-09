@@ -3,11 +3,42 @@
 # Every supported `uname -s`/`uname -m` pair must map to the archive the
 # release workflow actually publishes.
 set -eu
+# An in-process shell may resolve built-ins before PATH, so use the OS shell
+# before testing command mocks. A PATH entry cannot contain a colon.
+if [ "${1:-}" != "--isolated" ]; then
+  case "${TMPDIR:-/tmp}" in
+    *:*) test_tmpdir=/tmp ;;
+    *) test_tmpdir="${TMPDIR:-/tmp}" ;;
+  esac
+  exec /usr/bin/env -i \
+    HOME="${HOME:-/tmp}" TMPDIR="$test_tmpdir" \
+    PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+    /bin/sh "$0" --isolated "$@"
+fi
+
+
+# Do not let user-installed commands or exported shell functions replace the
+# platform mocks or the system utilities used to build the fixtures.
+SYSTEM_PATH="$(/usr/bin/getconf PATH 2>/dev/null || printf '%s' /usr/bin:/bin)"
+PATH="$SYSTEM_PATH"
+export PATH
+unset CDPATH ENV BASH_ENV
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/linf-installer-test.XXXXXX")"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT HUP INT TERM
+mock_bin="$TMP/common-bin"
+mkdir -p "$mock_bin"
+cat > "$mock_bin/id" <<'EOF'
+#!/bin/sh
+case "$1" in
+  -u) printf '%s\n' "${LINF_TEST_UID:-1000}" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod 0755 "$mock_bin/id"
+
 
 # platform_case <uname -s> <uname -m> <expected target triple>
 platform_case() {
@@ -82,11 +113,14 @@ EOF
   chmod 0755 "$fake_bin/curl"
 
   output="$(
-    PATH="$fake_bin:$PATH" \
+    env -i \
+    PATH="$fake_bin:$mock_bin:$SYSTEM_PATH" \
+    HOME="$TMP" \
+    TMPDIR="$TMP" \
     LINF_INSTALL_FIXTURE="$fixture" \
     LINF_INSTALL_ASSET="$asset" \
     LINF_INSTALL_DIR="$env_install_dir" \
-    sh "$ROOT/scripts/release-install.sh" --install-dir "$install_dir"
+    /bin/sh "$ROOT/scripts/release-install.sh" --install-dir "$install_dir"
   )"
 
   [ -x "$install_dir/linf" ] || { printf '%s %s: linf was not installed\n' "$os" "$machine" >&2; exit 1; }
@@ -114,7 +148,30 @@ EOF
       exit 1
       ;;
   esac
+
+  # The guidance is conditional on the install directory actually being absent
+  # from PATH, not on the environment that launched this test.
+  output_on_path="$(
+    env -i \
+    PATH="$install_dir:$fake_bin:$mock_bin:$SYSTEM_PATH" \
+    HOME="$TMP" \
+    TMPDIR="$TMP" \
+    LINF_INSTALL_FIXTURE="$fixture" \
+    LINF_INSTALL_ASSET="$asset" \
+    /bin/sh "$ROOT/scripts/release-install.sh" --install-dir "$install_dir"
+  )"
+  case "$output_on_path" in
+    *'export PATH="'*)
+      printf '%s %s: unexpected PATH guidance when install directory is present\n' "$os" "$machine" >&2
+      exit 1
+      ;;
+  esac
 }
+if [ "${2:-}" = "--path-probe" ]; then
+  platform_case Darwin arm64 aarch64-apple-darwin
+  exit 0
+fi
+
 
 platform_case Darwin arm64 aarch64-apple-darwin
 platform_case Darwin x86_64 x86_64-apple-darwin
@@ -125,10 +182,13 @@ platform_case Linux arm64 aarch64-unknown-linux-gnu
 # A corrupted archive must fail the checksum step and install nothing.
 corrupt="$TMP/Linux-x86_64/fixture"
 printf 'tampered\n' >> "$corrupt/linf-x86_64-unknown-linux-gnu.tar.gz"
-if PATH="$TMP/Linux-x86_64/bin:$PATH" \
+if env -i \
+   PATH="$TMP/Linux-x86_64/bin:$mock_bin:$SYSTEM_PATH" \
+   HOME="$TMP" \
+   TMPDIR="$TMP" \
    LINF_INSTALL_FIXTURE="$corrupt" \
    LINF_INSTALL_ASSET="linf-x86_64-unknown-linux-gnu.tar.gz" \
-   sh "$ROOT/scripts/release-install.sh" --install-dir "$TMP/corrupt-install" >/dev/null 2>"$TMP/corrupt.err"; then
+   /bin/sh "$ROOT/scripts/release-install.sh" --install-dir "$TMP/corrupt-install" >/dev/null 2>"$TMP/corrupt.err"; then
   printf 'a tampered archive was installed\n' >&2
   exit 1
 fi
@@ -145,8 +205,26 @@ case "$1" in
 esac
 EOF
 chmod 0755 "$TMP/unsupported/uname"
-if PATH="$TMP/unsupported:$PATH" sh "$ROOT/scripts/release-install.sh" --install-dir "$TMP/unsupported/install" 2>"$TMP/unsupported/err"; then
+if env -i PATH="$TMP/unsupported:$mock_bin:$SYSTEM_PATH" HOME="$TMP" TMPDIR="$TMP" \
+   /bin/sh "$ROOT/scripts/release-install.sh" --install-dir "$TMP/unsupported/install" 2>"$TMP/unsupported/err"; then
   printf 'unsupported platform was accepted\n' >&2
   exit 1
 fi
 grep -q 'unsupported platform: Linux riscv64' "$TMP/unsupported/err"
+
+# Refusal to run as root must not depend on who launched the test.
+if env -i PATH="$TMP/Linux-x86_64/bin:$mock_bin:$SYSTEM_PATH" HOME="$TMP" TMPDIR="$TMP" \
+   LINF_TEST_UID=0 /bin/sh "$ROOT/scripts/release-install.sh" --install-dir "$TMP/root-install" \
+   >"$TMP/root.out" 2>"$TMP/root.err"; then
+  printf 'root installation was accepted\n' >&2
+  exit 1
+fi
+grep -q 'do not run the installer as root' "$TMP/root.err"
+[ ! -e "$TMP/root-install/linf" ] || { printf 'root installation left a binary behind\n' >&2; exit 1; }
+
+# User PATH entries must not be able to replace fixture-building utilities.
+mkdir -p "$TMP/hostile-bin"
+printf '#!/bin/sh\nexit 99\n' > "$TMP/hostile-bin/tar"
+chmod 0755 "$TMP/hostile-bin/tar"
+env -i PATH="$TMP/hostile-bin:$SYSTEM_PATH" HOME="$TMP" TMPDIR="$TMP" \
+  /bin/sh "$ROOT/scripts/test-release-install.sh" --path-probe

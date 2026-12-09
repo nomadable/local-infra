@@ -387,11 +387,7 @@ pub fn resource_detail_lines(
             ));
             lines.push(field(
                 "access key",
-                format!(
-                    "{}   policy {}",
-                    mask_access_key(resource.principal(), revealed),
-                    crate::core::minio::policy_name(resource.name())
-                ),
+                mask_access_key(resource.principal(), revealed),
                 theme,
             ));
             lines.push(field(
@@ -1309,7 +1305,6 @@ mod tests {
         assert!(text.contains("region us-east-1"));
         assert!(text.contains("AKIA****************"));
         assert!(!text.contains("AKIALINF0000000EXAMPLE\n"));
-        assert!(text.contains("policy linf-letsbid-dev-assets"));
         assert!(text.contains("142개"));
         assert!(text.contains(MASK));
         assert!(!text.contains("sEcReT"));

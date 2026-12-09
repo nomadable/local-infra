@@ -198,9 +198,12 @@ async fn create_inner(
         encoding: s.encoding.clone(),
         locale: s.locale.clone(),
     };
+    let mut created = pg::CreationProgress::default();
 
     r.step(1, 3, format!("DB {} 및 계정 생성", s.database_name));
-    if let Err(e) = pg::create_database_and_role(&x, &engine_instance, &spec, password).await {
+    if let Err(e) =
+        pg::create_database_and_role(&x, &engine_instance, &spec, password, &mut created).await
+    {
         *rollback = Some(
             undo(
                 ctx,
@@ -208,6 +211,7 @@ async fn create_inner(
                 &engine_instance,
                 &spec.database,
                 &spec.owner,
+                &created,
                 &credential_ref,
             )
             .await,
@@ -228,6 +232,7 @@ async fn create_inner(
                 &engine_instance,
                 &spec.database,
                 &spec.owner,
+                &created,
                 &credential_ref,
             )
             .await,
@@ -258,6 +263,7 @@ async fn create_inner(
                 &engine_instance,
                 &spec.database,
                 &spec.owner,
+                &created,
                 &credential_ref,
             )
             .await,
@@ -347,13 +353,14 @@ async fn undo(
     e: &EngineInstance,
     database: &str,
     role: &str,
+    created: &pg::CreationProgress,
     credential_ref: &str,
 ) -> String {
     let _ = ctx.secrets.delete(credential_ref);
-    match pg::drop_database_and_role(x, e, database, role).await {
-        Ok(()) => format!("생성 실패로 DB `{database}`와 계정 `{role}`을(를) 정리했습니다"),
+    match pg::drop_created_resources(x, e, database, role, created).await {
+        Ok(()) => "생성 실패로 이 작업에서 만든 리소스를 정리했습니다".to_string(),
         Err(e) => format!(
-            "생성 실패 후 정리도 실패했습니다: {}. `{database}`/`{role}`이 남아 있는지 확인하세요",
+            "생성 실패 후 정리도 실패했습니다: {}. 이 작업에서 만든 `{database}`/`{role}`이 남아 있는지 확인하세요",
             e.as_diagnostic().what
         ),
     }
@@ -623,6 +630,21 @@ async fn drop_inner(
     r: &Reporter,
     act: &mut Activity<'_>,
 ) -> Result<()> {
+    if pg::role_has_external_dependencies(
+        x,
+        &v.engine,
+        &v.database.database_name,
+        &v.database.username,
+    )
+    .await?
+    {
+        return Err(Error::Refused(format!(
+            "계정 `{}`이(가) 다른 DB 또는 객체에 필요하므로 `{}` DB를 삭제하지 않았습니다. \
+             복원 전 보존된 DB를 포함해 계정의 다른 의존성을 확인하고 \
+             필요한 데이터를 보존한 뒤 다시 시도하세요.",
+            v.database.username, v.database.database_name
+        )));
+    }
     crate::core::tunnel::stop_for_resource(ctx, &v.database.id).await?;
     act.step("관련 SSH 터널을 정리했습니다");
     r.step(1, 3, format!("DB {} 삭제", v.database.database_name));
@@ -831,12 +853,25 @@ async fn duplicate_inner(
     let credential_ref = secrets::database_ref(&id);
     let password = util::generate_password(PASSWORD_LEN);
     ctx.secrets.set(&credential_ref, &password)?;
+    let mut created = pg::CreationProgress::default();
 
     r.step(1, 4, format!("계정 {username} 생성"));
     if let Err(e) = pg::create_role(x, &v.engine, username, &password).await {
-        *rollback = Some(undo(ctx, x, &v.engine, new_name, username, &credential_ref).await);
+        *rollback = Some(
+            undo(
+                ctx,
+                x,
+                &v.engine,
+                new_name,
+                username,
+                &created,
+                &credential_ref,
+            )
+            .await,
+        );
         return Err(e);
     }
+    created.role_created = true;
     r.step_done(1);
 
     r.step(2, 4, format!("DB {new_name} 복제"));
@@ -846,10 +881,22 @@ async fn duplicate_inner(
         new_name,
         username,
         &v.database.database_name,
+        &mut created,
     )
     .await
     {
-        *rollback = Some(undo(ctx, x, &v.engine, new_name, username, &credential_ref).await);
+        *rollback = Some(
+            undo(
+                ctx,
+                x,
+                &v.engine,
+                new_name,
+                username,
+                &created,
+                &credential_ref,
+            )
+            .await,
+        );
         return Err(e);
     }
     act.step(format!("{} → {new_name} 복제", v.database.database_name));
@@ -857,14 +904,36 @@ async fn duplicate_inner(
 
     r.step(3, 4, "소유권 이전");
     if let Err(e) = pg::take_ownership(x, &v.engine, new_name, username).await {
-        *rollback = Some(undo(ctx, x, &v.engine, new_name, username, &credential_ref).await);
+        *rollback = Some(
+            undo(
+                ctx,
+                x,
+                &v.engine,
+                new_name,
+                username,
+                &created,
+                &credential_ref,
+            )
+            .await,
+        );
         return Err(e);
     }
     r.step_done(3);
 
     r.step(4, 4, "접속 테스트");
     if let Err(e) = pg::verify_login(x, &v.engine, new_name, username, &password).await {
-        *rollback = Some(undo(ctx, x, &v.engine, new_name, username, &credential_ref).await);
+        *rollback = Some(
+            undo(
+                ctx,
+                x,
+                &v.engine,
+                new_name,
+                username,
+                &created,
+                &credential_ref,
+            )
+            .await,
+        );
         return Err(e);
     }
     r.step_done(4);
@@ -882,7 +951,18 @@ async fn duplicate_inner(
         last_backup_at: None,
     };
     if let Err(e) = ctx.store.insert_database(&row) {
-        *rollback = Some(undo(ctx, x, &v.engine, new_name, username, &credential_ref).await);
+        *rollback = Some(
+            undo(
+                ctx,
+                x,
+                &v.engine,
+                new_name,
+                username,
+                &created,
+                &credential_ref,
+            )
+            .await,
+        );
         return Err(e);
     }
 

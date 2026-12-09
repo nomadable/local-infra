@@ -144,16 +144,13 @@ impl SecretStore {
     }
 
     pub fn set(&self, reference: &str, secret: &str) -> Result<()> {
-        self.remember(reference, secret);
         if let Some(file) = &self.file {
-            return file.lock().expect("vault poisoned").set(reference, secret);
+            file.lock()
+                .expect("vault poisoned")
+                .set(reference, secret)?;
         }
-        match self.mode {
-            SecretMode::None => Ok(()),
-            SecretMode::Keyring | SecretMode::File => {
-                unreachable!("persistent modes always have a vault")
-            }
-        }
+        self.remember(reference, secret);
+        Ok(())
     }
 
     pub fn get(&self, reference: &str) -> Result<Option<String>> {
@@ -184,19 +181,20 @@ impl SecretStore {
     }
 
     pub fn delete(&self, reference: &str) -> Result<()> {
-        self.ephemeral
-            .lock()
-            .expect("secret cache poisoned")
-            .remove(reference);
+        self.delete_many(&[reference])
+    }
+
+    pub fn delete_many(&self, references: &[&str]) -> Result<()> {
         if let Some(file) = &self.file {
-            return file.lock().expect("vault poisoned").delete(reference);
+            file.lock()
+                .expect("vault poisoned")
+                .delete_many(references)?;
         }
-        match self.mode {
-            SecretMode::None => Ok(()),
-            SecretMode::Keyring | SecretMode::File => {
-                unreachable!("persistent modes always have a vault")
-            }
+        let mut ephemeral = self.ephemeral.lock().expect("secret cache poisoned");
+        for reference in references {
+            ephemeral.remove(*reference);
         }
+        Ok(())
     }
 }
 
@@ -313,10 +311,22 @@ impl FileVault {
     }
 
     fn set(&mut self, reference: &str, secret: &str) -> Result<()> {
-        self.vault
+        let previous = self
+            .vault
             .entries
             .insert(reference.to_string(), seal(&self.key, secret.as_bytes())?);
-        self.flush()
+        if let Err(error) = self.flush() {
+            match previous {
+                Some(value) => {
+                    self.vault.entries.insert(reference.to_string(), value);
+                }
+                None => {
+                    self.vault.entries.remove(reference);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn get(&self, reference: &str) -> Result<Option<String>> {
@@ -327,15 +337,39 @@ impl FileVault {
         Ok(Some(String::from_utf8_lossy(&plain).into_owned()))
     }
 
-    fn delete(&mut self, reference: &str) -> Result<()> {
-        self.vault.entries.remove(reference);
-        self.flush()
+    fn delete_many(&mut self, references: &[&str]) -> Result<()> {
+        let removed: Vec<_> = references
+            .iter()
+            .filter_map(|reference| {
+                self.vault
+                    .entries
+                    .remove(*reference)
+                    .map(|value| ((*reference).to_string(), value))
+            })
+            .collect();
+        if removed.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.flush() {
+            self.vault.entries.extend(removed);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn flush(&self) -> Result<()> {
-        let text = serde_json::to_string_pretty(&self.vault)?;
-        std::fs::write(&self.path, text)?;
-        harden_file(&self.path)
+        use std::io::Write;
+        let text = serde_json::to_vec_pretty(&self.vault)?;
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| Error::Usage("금고 경로에 상위 디렉터리가 없습니다.".into()))?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        harden_file(temporary.path())?;
+        temporary.write_all(&text)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&self.path).map_err(|e| e.error)?;
+        Ok(())
     }
 }
 
@@ -587,5 +621,22 @@ mod tests {
         let (s, warn) = open_file(dir.path(), "");
         assert_eq!(s.mode(), SecretMode::None);
         assert!(warn.is_some());
+    }
+
+    #[test]
+    fn failed_vault_replacement_preserves_original_and_cached_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.vault");
+        let mut vault = FileVault::open_path(path.clone(), "passphrase").unwrap();
+        vault.set("database:1", "old").unwrap();
+        vault.set("database:2", "second").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        vault.path = dir.path().to_path_buf();
+        assert!(vault.set("database:1", "new").is_err());
+        assert_eq!(vault.get("database:1").unwrap().as_deref(), Some("old"));
+        assert!(vault.delete_many(&["database:1", "database:2"]).is_err());
+        assert_eq!(vault.get("database:1").unwrap().as_deref(), Some("old"));
+        assert_eq!(vault.get("database:2").unwrap().as_deref(), Some("second"));
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 }

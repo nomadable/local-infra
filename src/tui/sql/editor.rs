@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const MAX_RECOVERED: usize = 20;
 const UNDO_LIMIT: usize = 200;
@@ -241,7 +243,10 @@ impl Buffer {
         let before = &self.text[..self.cursor];
         let line = before.bytes().filter(|byte| *byte == b'\n').count();
         let start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
-        let column = self.text[start..self.cursor].chars().count();
+        let column = self.text[start..self.cursor]
+            .graphemes(true)
+            .map(UnicodeWidthStr::width)
+            .sum();
         (line, column)
     }
 
@@ -261,11 +266,15 @@ impl Buffer {
             .find('\n')
             .map(|offset| start + offset)
             .unwrap_or(self.text.len());
-        self.text[start..end]
-            .char_indices()
-            .nth(column)
-            .map(|(offset, _)| start + offset)
-            .unwrap_or(end)
+        let mut cells = 0;
+        for (offset, grapheme) in self.text[start..end].grapheme_indices(true) {
+            let width = UnicodeWidthStr::width(grapheme);
+            if cells + width > column {
+                return start + offset;
+            }
+            cells += width;
+        }
+        end
     }
 
     fn begin_selection(&mut self, select: bool) {
@@ -495,9 +504,33 @@ mod tests {
         let mut buffer = Buffer::empty(1);
         buffer.insert("select 한글\nfrom users");
 
-        buffer.set_cursor(0, 8, false);
-        assert_eq!(buffer.line_column(), (0, 8));
+        buffer.set_cursor(0, 9, false);
+        assert_eq!(buffer.line_column(), (0, 9));
         buffer.set_cursor(1, 4, true);
         assert_eq!(buffer.selected_text(), Some("글\nfrom"));
+    }
+
+    #[test]
+    fn display_columns_keep_wide_and_combining_graphemes_together() {
+        let mut buffer = Buffer::empty(1);
+        buffer.insert("한글a\u{301}👨‍👩‍👧‍👦z\nab한x");
+
+        for (column, expected) in [
+            (0, ""),
+            (1, ""),
+            (2, "한"),
+            (3, "한"),
+            (4, "한글"),
+            (5, "한글a\u{301}"),
+            (6, "한글a\u{301}"),
+            (7, "한글a\u{301}👨‍👩‍👧‍👦"),
+        ] {
+            buffer.set_cursor(0, column, false);
+            assert_eq!(&buffer.text[..buffer.cursor], expected, "column {column}");
+        }
+        buffer.set_cursor(0, 4, false);
+        buffer.move_vertical(1, false);
+        assert_eq!(buffer.line_column(), (1, 4));
+        assert_eq!(&buffer.text[buffer.cursor..], "x");
     }
 }

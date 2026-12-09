@@ -1,6 +1,6 @@
 [package]
 name = "local-infra"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.88"
 description = "local-infra — shared local and remote development infrastructure from the terminal"
@@ -59,6 +59,7 @@ tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
 toml = "0.8"
 tempfile = "3"
+unicode-segmentation = "1"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 

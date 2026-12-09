@@ -29,6 +29,7 @@ impl Ctx {
         let paths = Paths::resolve()?;
         paths.ensure()?;
         let config = Config::load(&paths.config_path)?;
+        let (lock, lock_holder) = acquire_lock(&paths.lock_path)?;
         let store = Store::open(&paths.db_path)?;
         let (secrets, warning) = SecretStore::open(config.secrets.mode, &paths.state_dir);
 
@@ -37,7 +38,6 @@ impl Ctx {
             notices.push(w);
         }
 
-        let (lock, lock_holder) = acquire_lock(&paths.lock_path)?;
         if lock.is_none() {
             notices.push(match lock_holder {
                 Some(pid) => format!(
@@ -55,6 +55,31 @@ impl Ctx {
             secrets,
             origin,
             notices,
+            lock,
+            lock_holder,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test(root: &std::path::Path) -> Result<Self> {
+        let paths = Paths {
+            state_dir: root.to_path_buf(),
+            config_dir: root.to_path_buf(),
+            run_dir: root.join("run"),
+            db_path: root.join("state.db"),
+            lock_path: root.join("instance.lock"),
+            config_path: root.join("config.toml"),
+            default_backup_dir: root.join("backups"),
+        };
+        paths.ensure()?;
+        let (lock, lock_holder) = acquire_lock(&paths.lock_path)?;
+        Ok(Self {
+            paths,
+            config: Config::default(),
+            store: Store::open_in_memory()?,
+            secrets: SecretStore::restricted(),
+            origin: Origin::Cli,
+            notices: Vec::new(),
             lock,
             lock_holder,
         })
@@ -93,16 +118,7 @@ impl Ctx {
     }
 }
 
-/// `Ok((Some(file), None))` when the lock was taken, `Ok((None, Some(pid)))`
-/// when a *live* other process holds it.
-///
-/// A failed `flock` alone is not proof of contention. Spawning a child
-/// duplicates this process's descriptors until the child `exec`s, and the
-/// duplicate keeps the lock alive for that window — and this process spawns
-/// `docker` and `ssh` constantly. A stale lock file left by a killed process
-/// has the same shape. So the recorded pid, not the descriptor, is the
-/// authority: contention is only reported for a pid that is alive and is not
-/// us.
+/// The lock itself is authoritative; the recorded PID is diagnostic only.
 fn acquire_lock(path: &std::path::Path) -> Result<(Option<File>, Option<i32>)> {
     let file = File::options()
         .create(true)
@@ -123,12 +139,10 @@ fn acquire_lock(path: &std::path::Path) -> Result<(Option<File>, Option<i32>)> {
         if let Some(pid) = contending_pid(recorded, me, process_alive) {
             return Ok((None, Some(pid)));
         }
-        // Stale file, or our own descriptor duplicated into a child. Give the
-        // duplicate a moment to disappear so we still end up holding a real
-        // `flock`, then take ownership regardless.
+        // A stale PID or an inherited descriptor cannot grant write access.
+        // Wait briefly for the holder to publish its PID or release the lock.
         if std::time::Instant::now() >= deadline {
-            claim(&file, me)?;
-            return Ok((Some(file), None));
+            return Ok((None, None));
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -288,5 +302,23 @@ mod tests {
         let (file, holder) = acquire_lock(&path).unwrap();
         assert!(file.is_none());
         assert_eq!(holder, Some(other));
+    }
+
+    #[test]
+    fn held_lock_with_unpublished_pid_never_grants_write_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instance.lock");
+        let held = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        assert!(try_lock(&held).unwrap());
+        let (file, holder) = acquire_lock(&path).unwrap();
+        assert!(file.is_none());
+        assert_eq!(holder, None);
+        assert_eq!(read_pid(&path), None);
     }
 }
